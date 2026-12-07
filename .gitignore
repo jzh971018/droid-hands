@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+.pytest_cache/
+
+# Local captures, XML dumps, and evaluation artifacts
+.live_eval/
+*.png
+*.jpg
+*.jpeg
+*.webp
+*.xml
+*.log
+
+# OS / Editor
+.DS_Store
+.vscode/
+.idea/
