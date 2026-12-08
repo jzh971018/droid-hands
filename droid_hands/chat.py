@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from .adb import AdbClient, AdbError, DeviceStateSnapshot, preflight_device_state, query_device_state, validate_package_name
+from .agent_client import AgentError, DroidAgentClient
 from .apps import DOUBAO_PROFILE, PROFILES_BY_NAME, AppProfile, resolve_profile
 from .completion import (
     CompletionConfig,
@@ -32,6 +33,22 @@ from .xml_ui import (
     is_ime_package,
     parse_ui_nodes,
 )
+
+
+def _dump_nodes(adb: AdbClient) -> List[UiNode]:
+    dump_nodes_fn = getattr(adb, "dump_ui_nodes", None)
+    if callable(dump_nodes_fn):
+        return list(dump_nodes_fn())
+    return parse_ui_nodes(adb.dump_ui_xml())
+
+
+def _get_active_agent(adb: AdbClient) -> Optional[DroidAgentClient]:
+    ensure_fn = getattr(adb, "ensure_agent", None)
+    if callable(ensure_fn):
+        agent = ensure_fn()
+        if agent is not None:
+            return agent
+    return getattr(adb, "active_agent", None)
 
 
 @dataclass(frozen=True)
@@ -270,7 +287,27 @@ def perform_agent_action(
     wants_tap = selector or tap_xy is not None
     if target_pkg and state.foreground_package != target_pkg:
         adb.launch_app(target_pkg)
-        sleep_fn(launch_wait_sec)
+        agent_fast = _get_active_agent(adb) if sleep_fn is time.sleep else None
+        if agent_fast is not None and launch_wait_sec > 0.35:
+            deadline = time.monotonic() + launch_wait_sec
+            landed = False
+            while time.monotonic() < deadline:
+                sleep_fn(0.12)
+                try:
+                    st_now = agent_fast.device_state()
+                    if st_now.get("foreground_package") == target_pkg:
+                        landed = True
+                        break
+                except AgentError:
+                    break
+            if landed:
+                sleep_fn(0.28)
+            else:
+                rem = deadline - time.monotonic()
+                if rem > 0:
+                    sleep_fn(rem)
+        else:
+            sleep_fn(launch_wait_sec)
         if wants_tap or not inspect_after:
             state = query_device_state(adb)
     if dismiss_keyboard:
@@ -281,7 +318,7 @@ def perform_agent_action(
         if state.notification_shade_open:
             return result("needs_agent", "NOTIFICATION_SHADE_OPEN")
         try:
-            nodes = parse_ui_nodes(adb.dump_ui_xml())
+            nodes = _dump_nodes(adb)
         except (AdbError, ValueError) as exc:
             if selector:
                 return result("needs_agent", "UI_DUMP_UNAVAILABLE", warning=str(exc))
@@ -348,7 +385,7 @@ def perform_agent_action(
     if inspect_after:
         state = query_device_state(adb, include_ime=True)
         try:
-            nodes = parse_ui_nodes(adb.dump_ui_xml())
+            nodes = _dump_nodes(adb)
         except (AdbError, ValueError) as exc:
             return result("acted", "ACTION_COMPLETED", warning=str(exc))
         blocker = detect_safety_or_blocker(nodes, foreground_pkg=state.foreground_package, check_privacy=True)
@@ -470,7 +507,7 @@ def send_prompt(
         nodes = list(initial_nodes)
     else:
         try:
-            nodes = parse_ui_nodes(adb.dump_ui_xml())
+            nodes = _dump_nodes(adb)
         except (AdbError, ValueError) as exc:
             return SendResult(
                 ok=False,
@@ -556,7 +593,7 @@ def send_prompt(
             adb.tap(*target.center)
             sleep_fn(0.6)
             try:
-                nodes = parse_ui_nodes(adb.dump_ui_xml())
+                nodes = _dump_nodes(adb)
             except (AdbError, ValueError) as exc:
                 return SendResult(
                     ok=False,
@@ -697,109 +734,90 @@ def send_prompt(
                 )
             return None
 
-        # 6. Short, signal-safe AdbIME session: switch -> focus -> Base64 broadcast -> verify -> tap Send -> restore SogouIME
-        elevated_focused_edit = not switched and "EditText" in target.cls and target.focused and target.y1 < 1800
-        if not switched:
-            session.enter_context(adb.adb_ime_session())
-        if elevated_focused_edit:
-            # Collapsing Sogou moves this still-focused field. Verify the broadcast before re-locating it.
-            sleep_fn(0.35)
-        else:
-            adb.tap(*input_xy)
-            sleep_fn(0.5)
-        adb.input_b64_text(prompt, sleep_fn=sleep_fn)
-        sleep_fn(0.6)
+        # 6. Fast path: zero-IME-switch ACTION_SET_TEXT via on-device DroidUiAgent when available.
+        # Self-verifying: requires exact prompt landing + enabled Send button + zero drift/blockers;
+        # transparently clears and falls back to AdbIME on apps that ignore ACTION_SET_TEXT (e.g. Kimi).
+        typed_nodes: Optional[List[UiNode]] = None
+        used_agent_set_text = False
+        agent = _get_active_agent(adb)
+        if agent is not None and not allow_append and not switched:
+            try:
+                edit_target = target
+                if "EditText" not in edit_target.cls:
+                    adb.tap(*edit_target.center)
+                    sleep_fn(0.35)
+                    revealed_nodes = _dump_nodes(adb)
+                    rev_kind, rev_edit = find_input_target(
+                        revealed_nodes, effective_profile, allow_draft_textview=False
+                    )
+                    if rev_kind == "input" and rev_edit is not None:
+                        edit_target = rev_edit
+                        input_xy = rev_edit.center
+                if "EditText" in edit_target.cls:
+                    ok_set, _, set_nodes, _ = agent.set_text(
+                        prompt, bounds=edit_target.bounds, include_tree=True
+                    )
+                    if ok_set and set_nodes:
+                        blk_fast = detect_safety_or_blocker(
+                            set_nodes, foreground_pkg=fg_pkg, check_privacy=True
+                        )
+                        if blk_fast is not None:
+                            return SendResult(
+                                ok=False,
+                                status=blk_fast.status,
+                                reason=blk_fast.reason,
+                                serial=adb.serial,
+                                app=profile.name,
+                                package=fg_pkg,
+                                ime_restored=True,
+                                message=blk_fast.message,
+                                input_center=input_xy,
+                                blocker=blk_fast,
+                                ui_digest=build_ui_digest(set_nodes),
+                                last_nodes=tuple(set_nodes),
+                            )
+                        drift_fast = _check_post_type_drift(set_nodes, "after agent set_text")
+                        if drift_fast is not None:
+                            return drift_fast
+                        pk_fast, pe_fast = find_input_target(
+                            set_nodes, effective_profile, allow_draft_textview=False
+                        )
+                        landed_ok = (
+                            pk_fast == "input"
+                            and pe_fast is not None
+                            and not _input_failed_to_land(pe_fast)
+                        )
+                        send_fast = find_send_button(set_nodes, effective_profile) if click_send else None
+                        send_ok = (not click_send) or (send_fast is not None and send_fast.enabled)
+                        if landed_ok and send_ok:
+                            typed_nodes = set_nodes
+                            used_agent_set_text = True
+                        else:
+                            # App did not enable Send on ACTION_SET_TEXT; clear before AdbIME fallback.
+                            try:
+                                agent.set_text("", bounds=edit_target.bounds, include_tree=False)
+                            except AgentError:
+                                pass
+            except (AgentError, AdbError, ValueError):
+                typed_nodes = None
+                used_agent_set_text = False
 
-        try:
-            typed_nodes = parse_ui_nodes(adb.dump_ui_xml())
-        except (AdbError, ValueError) as exc:
-            return SendResult(
-                ok=False,
-                status="needs_agent",
-                reason="UI_DUMP_UNAVAILABLE",
-                serial=adb.serial,
-                app=profile.name,
-                package=fg_pkg,
-                ime_restored=True,
-                message=f"Could not dump UI XML to verify prompt input after typing: {exc}",
-                input_center=input_xy,
-            )
-
-        blocker = detect_safety_or_blocker(typed_nodes, foreground_pkg=fg_pkg, check_privacy=True)
-        if blocker is not None:
-            return SendResult(
-                ok=False,
-                status=blocker.status,
-                reason=blocker.reason,
-                serial=adb.serial,
-                app=profile.name,
-                package=fg_pkg,
-                ime_restored=True,
-                message=blocker.message,
-                input_center=input_xy,
-                blocker=blocker,
-                ui_digest=build_ui_digest(typed_nodes),
-                last_nodes=tuple(typed_nodes),
-            )
-
-        drift_res = _check_post_type_drift(typed_nodes, "after tapping input")
-        if drift_res is not None:
-            return drift_res
-
-        # Verify text actually landed in an EditText (using `allow_draft_textview=False` so static
-        # bottom disclaimer/reply TextViews are never mistaken for typed input if the box vanished).
-        post_kind, post_edit = find_input_target(typed_nodes, effective_profile, allow_draft_textview=False)
-        if post_kind != "input" or post_edit is None:
-            msg = (
-                "Input bar reverted to voice mode instead of accepting text focus."
-                if post_kind == "switch_to_text"
-                else "Input box disappeared or could not be verified in XML after typing; refusing unverified action."
-            )
-            return SendResult(
-                ok=False,
-                status="needs_agent",
-                reason="INPUT_NOT_ACCEPTED",
-                serial=adb.serial,
-                app=profile.name,
-                package=fg_pkg,
-                ime_restored=True,
-                message=msg,
-                input_center=input_xy,
-                ui_digest=build_ui_digest(typed_nodes),
-                last_nodes=tuple(typed_nodes),
-            )
-
-        if _input_failed_to_land(post_edit):
-            # Only retry-tap if the post-tap target is still empty/placeholder (or unchanged existing_text
-            # when `--allow-append` was explicitly requested). Never retry-append into a newly appeared
-            # unrelated pre-filled EditText (e.g. a modal form field holding a phone number)!
-            post_empty, post_txt = inspect_input_emptiness(post_edit, effective_profile)
-            safe_to_retry = post_empty or (allow_append and not is_empty and post_txt == existing_text)
-            if not safe_to_retry:
-                return SendResult(
-                    ok=False,
-                    status="needs_agent",
-                    reason="INPUT_NOT_ACCEPTED",
-                    serial=adb.serial,
-                    app=profile.name,
-                    package=fg_pkg,
-                    ime_restored=True,
-                    message=(
-                        f"Focused EditText contains unexpected pre-filled text ({post_txt[:40]!r}) "
-                        "unrelated to prompt; refusing to append or send."
-                    ),
-                    input_center=input_xy,
-                    ui_digest=build_ui_digest(typed_nodes),
-                    last_nodes=tuple(typed_nodes),
-                )
-
-            input_xy = post_edit.center
-            adb.tap(*input_xy)
-            sleep_fn(0.45)
+        if not used_agent_set_text:
+            # Standard short, signal-safe AdbIME session: switch -> focus -> Base64 broadcast -> verify -> tap Send -> restore SogouIME
+            elevated_focused_edit = not switched and "EditText" in target.cls and target.focused and target.y1 < 1800
+            if not switched:
+                session.enter_context(adb.adb_ime_session())
+            if elevated_focused_edit:
+                # Collapsing Sogou moves this still-focused field. Verify the broadcast before re-locating it.
+                sleep_fn(0.35)
+            else:
+                adb.tap(*input_xy)
+                sleep_fn(0.5)
             adb.input_b64_text(prompt, sleep_fn=sleep_fn)
             sleep_fn(0.6)
+
             try:
-                typed_nodes = parse_ui_nodes(adb.dump_ui_xml())
+                typed_nodes = _dump_nodes(adb)
             except (AdbError, ValueError) as exc:
                 return SendResult(
                     ok=False,
@@ -809,7 +827,7 @@ def send_prompt(
                     app=profile.name,
                     package=fg_pkg,
                     ime_restored=True,
-                    message=f"Could not dump UI XML after retry typing: {exc}",
+                    message=f"Could not dump UI XML to verify prompt input after typing: {exc}",
                     input_center=input_xy,
                 )
 
@@ -830,12 +848,19 @@ def send_prompt(
                     last_nodes=tuple(typed_nodes),
                 )
 
-            retry_drift = _check_post_type_drift(typed_nodes, "after retry typing")
-            if retry_drift is not None:
-                return retry_drift
+            drift_res = _check_post_type_drift(typed_nodes, "after tapping input")
+            if drift_res is not None:
+                return drift_res
 
-            retry_kind, retry_edit = find_input_target(typed_nodes, effective_profile, allow_draft_textview=False)
-            if retry_kind != "input" or retry_edit is None or _input_failed_to_land(retry_edit):
+            # Verify text actually landed in an EditText (using `allow_draft_textview=False` so static
+            # bottom disclaimer/reply TextViews are never mistaken for typed input if the box vanished).
+            post_kind, post_edit = find_input_target(typed_nodes, effective_profile, allow_draft_textview=False)
+            if post_kind != "input" or post_edit is None:
+                msg = (
+                    "Input bar reverted to voice mode instead of accepting text focus."
+                    if post_kind == "switch_to_text"
+                    else "Input box disappeared or could not be verified in XML after typing; refusing unverified action."
+                )
                 return SendResult(
                     ok=False,
                     status="needs_agent",
@@ -844,15 +869,98 @@ def send_prompt(
                     app=profile.name,
                     package=fg_pkg,
                     ime_restored=True,
-                    message=(
-                        "Input box did not accept ADB_INPUT_B64 broadcast after retry; "
-                        "check that ADBKeyboard is enabled (`ime enable com.android.adbkeyboard/.AdbIME`) "
-                        "and no overlay is stealing focus."
-                    ),
+                    message=msg,
                     input_center=input_xy,
                     ui_digest=build_ui_digest(typed_nodes),
                     last_nodes=tuple(typed_nodes),
                 )
+
+            if _input_failed_to_land(post_edit):
+                # Only retry-tap if the post-tap target is still empty/placeholder (or unchanged existing_text
+                # when `--allow-append` was explicitly requested). Never retry-append into a newly appeared
+                # unrelated pre-filled EditText (e.g. a modal form field holding a phone number)!
+                post_empty, post_txt = inspect_input_emptiness(post_edit, effective_profile)
+                safe_to_retry = post_empty or (allow_append and not is_empty and post_txt == existing_text)
+                if not safe_to_retry:
+                    return SendResult(
+                        ok=False,
+                        status="needs_agent",
+                        reason="INPUT_NOT_ACCEPTED",
+                        serial=adb.serial,
+                        app=profile.name,
+                        package=fg_pkg,
+                        ime_restored=True,
+                        message=(
+                            f"Focused EditText contains unexpected pre-filled text ({post_txt[:40]!r}) "
+                            "unrelated to prompt; refusing to append or send."
+                        ),
+                        input_center=input_xy,
+                        ui_digest=build_ui_digest(typed_nodes),
+                        last_nodes=tuple(typed_nodes),
+                    )
+
+                input_xy = post_edit.center
+                adb.tap(*input_xy)
+                sleep_fn(0.45)
+                adb.input_b64_text(prompt, sleep_fn=sleep_fn)
+                sleep_fn(0.6)
+                try:
+                    typed_nodes = _dump_nodes(adb)
+                except (AdbError, ValueError) as exc:
+                    return SendResult(
+                        ok=False,
+                        status="needs_agent",
+                        reason="UI_DUMP_UNAVAILABLE",
+                        serial=adb.serial,
+                        app=profile.name,
+                        package=fg_pkg,
+                        ime_restored=True,
+                        message=f"Could not dump UI XML after retry typing: {exc}",
+                        input_center=input_xy,
+                    )
+
+                blocker = detect_safety_or_blocker(typed_nodes, foreground_pkg=fg_pkg, check_privacy=True)
+                if blocker is not None:
+                    return SendResult(
+                        ok=False,
+                        status=blocker.status,
+                        reason=blocker.reason,
+                        serial=adb.serial,
+                        app=profile.name,
+                        package=fg_pkg,
+                        ime_restored=True,
+                        message=blocker.message,
+                        input_center=input_xy,
+                        blocker=blocker,
+                        ui_digest=build_ui_digest(typed_nodes),
+                        last_nodes=tuple(typed_nodes),
+                    )
+
+                retry_drift = _check_post_type_drift(typed_nodes, "after retry typing")
+                if retry_drift is not None:
+                    return retry_drift
+
+                retry_kind, retry_edit = find_input_target(typed_nodes, effective_profile, allow_draft_textview=False)
+                if retry_kind != "input" or retry_edit is None or _input_failed_to_land(retry_edit):
+                    return SendResult(
+                        ok=False,
+                        status="needs_agent",
+                        reason="INPUT_NOT_ACCEPTED",
+                        serial=adb.serial,
+                        app=profile.name,
+                        package=fg_pkg,
+                        ime_restored=True,
+                        message=(
+                            "Input box did not accept ADB_INPUT_B64 broadcast after retry; "
+                            "check that ADBKeyboard is enabled (`ime enable com.android.adbkeyboard/.AdbIME`) "
+                            "and no overlay is stealing focus."
+                        ),
+                        input_center=input_xy,
+                        ui_digest=build_ui_digest(typed_nodes),
+                        last_nodes=tuple(typed_nodes),
+                    )
+
+        assert typed_nodes is not None
 
         if not click_send:
             return SendResult(
@@ -902,7 +1010,7 @@ def send_prompt(
             dismissed_before_send = True
             for dump_attempt in range(2):
                 try:
-                    clean_nodes = parse_ui_nodes(adb.dump_ui_xml())
+                    clean_nodes = _dump_nodes(adb)
                     clean_send = find_send_button(clean_nodes, effective_profile)
                     if clean_send is not None:
                         send_xy = clean_send.center

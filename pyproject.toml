@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "droid-hands"
-version = "0.4.0"
+version = "0.5.0"
 description = "Token-saving deterministic Android ADB execution layer for AI agents: auto-chat, zero-token streaming completion detection, and pure screenshots."
 readme = "README.md"
 license = {text = "MIT"}
@@ -35,3 +35,6 @@ droid-hands = "droid_hands.__main__:main"
 
 [tool.setuptools.packages.find]
 include = ["droid_hands*"]
+
+[tool.setuptools.package-data]
+droid_hands = ["assets/*.dex"]

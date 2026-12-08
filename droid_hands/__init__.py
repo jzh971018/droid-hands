@@ -23,6 +23,7 @@ from .adb import (
     query_device_state,
     resolve_serial,
 )
+from .agent_client import AgentError, DroidAgentClient, parse_agent_nodes
 from .apps import (
     DEEPSEEK_PROFILE,
     DOUBAO_PROFILE,
@@ -88,6 +89,7 @@ __all__ = [
     "ActionResult",
     "AdbClient",
     "AdbError",
+    "AgentError",
     "AppProfile",
     "BlockerInfo",
     "CROP_BOTTOM_IME_BAR",
@@ -101,6 +103,7 @@ __all__ = [
     "DOUBAO_PROFILE",
     "DeviceStateSnapshot",
     "DeviceTransport",
+    "DroidAgentClient",
     "GENERIC_PROFILE",
     "ImeVisibilityState",
     "KIMI_PROFILE",

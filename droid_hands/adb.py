@@ -18,6 +18,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
+from .agent_client import KEYCODE_MAP, AgentError, DroidAgentClient, resolve_dex_path
+from .xml_ui import UiNode, parse_ui_nodes
+
 _REAL_SUBPROCESS_RUN = subprocess.run
 
 DEFAULT_ADB_HOST = "127.0.0.1"
@@ -1120,6 +1123,8 @@ class AdbClient:
     adb_host: Optional[str] = None
     adb_port: Optional[int] = None
     use_socket: Optional[bool] = None
+    use_agent: Optional[bool] = None
+    agent: Optional[DroidAgentClient] = None
 
     def __post_init__(self) -> None:
         if not self.serial or not self.serial.strip():
@@ -1130,14 +1135,61 @@ class AdbClient:
         self._is_real_subprocess: bool = (not custom_runner) and (self.runner is _REAL_SUBPROCESS_RUN)
         self._ime_session_depth: int = 0
         self._launch_activity_cache: Dict[str, str] = {}
+        self._agent_failed: bool = False
+        self._owns_agent: bool = False
         socket_enabled = self._is_real_subprocess if self.use_socket is None else bool(self.use_socket)
         if socket_enabled:
             host, port = _resolve_adb_server_addr(self.adb_host, self.adb_port)
             self._socket_transport: Optional[_AdbSocketTransport] = _AdbSocketTransport(self.serial, host, port)
         else:
             self._socket_transport = None
+        if self.use_agent is None:
+            env_flag = os.environ.get("DROID_HANDS_AGENT", "1").strip().lower()
+            self._agent_enabled: bool = (
+                self._is_real_subprocess
+                and env_flag not in ("0", "false", "no", "off")
+                and resolve_dex_path() is not None
+            )
+        else:
+            self._agent_enabled = bool(self.use_agent)
+
+    @property
+    def active_agent(self) -> Optional[DroidAgentClient]:
+        """Return currently connected agent if active (without auto-starting)."""
+        if self.agent is not None and getattr(self.agent, "is_connected", False):
+            return self.agent
+        return None
+
+    def ensure_agent(self) -> Optional[DroidAgentClient]:
+        """Lazily start on-device droid-ui-agent.dex if enabled; transparently return None on failure."""
+        if self.agent is not None and getattr(self.agent, "is_connected", False):
+            return self.agent
+        if not self._agent_enabled or self._agent_failed:
+            return None
+        if self.agent is None:
+            self.agent = DroidAgentClient(self.adb_bin, self.serial)
+            self._owns_agent = True
+        try:
+            self.agent.start()
+            return self.agent
+        except Exception:
+            self._agent_failed = True
+            try:
+                self.agent.close()
+            except Exception:
+                pass
+            if self._owns_agent:
+                self.agent = None
+            return None
 
     def close(self) -> None:
+        agent = getattr(self, "agent", None)
+        if agent is not None and getattr(self, "_owns_agent", False):
+            self.agent = None
+            try:
+                agent.close()
+            except Exception:
+                pass
         transport = getattr(self, "_socket_transport", None)
         if transport is not None:
             transport.close()
@@ -1159,6 +1211,7 @@ class AdbClient:
         adb_bin: Optional[str] = None,
         default_ime: str = SOGOU_IME,
         runner: Optional[RunnerFn] = None,
+        use_agent: Optional[bool] = None,
     ) -> "AdbClient":
         run_fn: RunnerFn = subprocess.run if runner is None else runner
         resolved_bin = adb_bin or find_adb_binary()
@@ -1168,6 +1221,7 @@ class AdbClient:
             adb_bin=resolved_bin,
             default_ime=default_ime,
             runner=runner,
+            use_agent=use_agent,
         )
 
     def build_cmd(self, *args: str) -> List[str]:
@@ -1297,7 +1351,27 @@ class AdbClient:
         return package, activity
 
     def get_device_state(self, include_ime: bool = False) -> DeviceStateSnapshot:
-        """Collect preflight state in a single marked shell response when supported."""
+        """Collect preflight state via on-device agent (~40ms) or single marked shell response."""
+        agent = self.ensure_agent()
+        if agent is not None:
+            try:
+                st = agent.device_state()
+                fg = str(st.get("foreground_package") or "") or None
+                locked = bool(st.get("locked", False))
+                wakefulness = str(st.get("wakefulness") or "Awake")
+                shade = bool(st.get("notification_shade_open", False))
+                if fg is not None or locked or wakefulness != "Awake" or shade:
+                    cur_ime = self.get_current_ime() if include_ime else None
+                    return DeviceStateSnapshot(
+                        wakefulness=wakefulness,
+                        locked=locked,
+                        notification_shade_open=shade,
+                        foreground_package=fg,
+                        foreground_activity=None,
+                        current_ime=cur_ime,
+                    )
+            except AgentError:
+                pass
         command = (
             "echo __PA_PWR__; dumpsys power | grep -E 'mWakefulness=|Display Power:'; "
             "echo __PA_POL__; dumpsys window policy; "
@@ -1387,7 +1461,20 @@ class AdbClient:
         return (proc.stdout or "").strip()
 
     def get_ime_visibility(self) -> ImeVisibilityState:
-        """Query `dumpsys input_method` to inspect actual active IME and soft-keyboard visibility."""
+        """Query `dumpsys input_method` (or on-device agent fast path) for active IME & keyboard state."""
+        agent = self.active_agent
+        if agent is not None:
+            try:
+                st = agent.device_state()
+                if st.get("ime_visible") is False:
+                    return ImeVisibilityState(
+                        current_ime=self.adb_ime if self.in_adb_ime_session else self.default_ime,
+                        ime_shown=False,
+                        is_adb_ime=self.in_adb_ime_session,
+                        full_soft_keyboard_shown=False,
+                    )
+            except AgentError:
+                pass
         proc = self.shell("dumpsys input_method", timeout=10.0, check=False)
         return parse_ime_visibility(proc.stdout or "", adb_ime=self.adb_ime)
 
@@ -1510,7 +1597,12 @@ class AdbClient:
 
         active_exc: Optional[BaseException] = None
         entered = False
+        armed_agent: Optional[DroidAgentClient] = None
         try:
+            agent = self.active_agent
+            if agent is not None:
+                if agent.arm_watchdog(self.default_ime, timeout_ms=3000):
+                    armed_agent = agent
             self.set_ime(self.adb_ime)
             self._ime_session_depth = 1
             entered = True
@@ -1523,6 +1615,8 @@ class AdbClient:
                 self._ime_session_depth = max(0, self._ime_session_depth - 1)
             _restore_signal_handlers()
             restored = True if restored_in_signal else self.restore_default_ime()
+            if restored and armed_agent is not None:
+                armed_agent.disarm_watchdog()
             if not restored and active_exc is None:
                 raise AdbError(
                     "IME_RESTORE_FAILED",
@@ -1572,9 +1666,34 @@ class AdbClient:
                 sleep_fn(chunk_delay)
 
     def tap(self, x: int, y: int) -> None:
+        agent = self.active_agent
+        if agent is not None:
+            try:
+                agent.tap(x, y)
+                return
+            except AgentError:
+                pass
         self.run("shell", "input", "tap", str(int(x)), str(int(y)), timeout=10.0, check=True)
 
-    def swipe(self, x1: int, y1: int, x2: int, y2: int, duration_ms: int = 350) -> None:
+    def swipe(
+        self,
+        x1: int,
+        y1: int,
+        x2: int,
+        y2: int,
+        duration_ms: int = 350,
+        *,
+        zero_velocity: bool = False,
+    ) -> None:
+        agent = self.active_agent
+        if agent is not None:
+            try:
+                move_ms = min(int(duration_ms), 220) if zero_velocity else max(80, int(duration_ms))
+                hold_ms = 55 if zero_velocity else 0
+                agent.drag(x1, y1, x2, y2, move_ms=move_ms, hold_ms=hold_ms)
+                return
+            except AgentError:
+                pass
         self.run(
             "shell",
             "input",
@@ -1589,7 +1708,27 @@ class AdbClient:
         )
 
     def keyevent(self, keycode: str) -> None:
+        agent = self.active_agent
+        mapped = KEYCODE_MAP.get(str(keycode))
+        if agent is not None and mapped is not None:
+            try:
+                agent.key(mapped)
+                return
+            except AgentError:
+                pass
         self.run("shell", "input", "keyevent", keycode, timeout=10.0, check=True)
+
+    def dump_ui_nodes(self, timeout: float = 15.0) -> List[UiNode]:
+        """Dump visible UI nodes via in-memory UiAutomation (~35ms) or fallback XML dump."""
+        agent = self.ensure_agent()
+        if agent is not None:
+            try:
+                nodes = agent.dump_nodes(timeout=min(timeout, 10.0))
+                if nodes:
+                    return nodes
+            except AgentError:
+                pass
+        return parse_ui_nodes(self.dump_ui_xml(timeout=timeout))
 
     def dump_ui_xml(self, timeout: float = 15.0) -> str:
         """

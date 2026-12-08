@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from .adb import AdbClient, AdbError, DeviceStateSnapshot, preflight_device_state
+from .agent_client import AgentError, DroidAgentClient
 from .apps import AppProfile
 from .xml_ui import (
     NON_CHAT_SYSTEM_PACKAGES,
@@ -486,6 +487,10 @@ def _analyze_turn_state(
     ]
     tool_composer_top_y: Optional[int] = (min(tool_close_ys) - 24) if tool_close_ys else None
 
+    edit_boxes = [
+        n.bounds for n in app_nodes if n.is_visible and "EditText" in n.cls and n.y1 >= 1400
+    ]
+
     content_nodes: List[UiNode] = []
     for n in app_nodes:
         if not n.is_visible or not n.text:
@@ -497,6 +502,10 @@ def _analyze_turn_state(
             continue
         if tool_composer_top_y is not None and n.y1 >= tool_composer_top_y:
             continue
+        if edit_boxes:
+            cx, cy = n.center
+            if any(ex1 <= cx <= ex2 and ey1 <= cy <= ey2 for ex1, ey1, ex2, ey2 in edit_boxes):
+                continue
         nt = _norm_text(n.text)
         if not nt or nt in chrome_norm:
             continue
@@ -749,6 +758,22 @@ def _inspect_nodes_package_drift(
     return None, app_pkgs[0]
 
 
+def _dump_nodes(adb: AdbClient) -> List[UiNode]:
+    dump_nodes_fn = getattr(adb, "dump_ui_nodes", None)
+    if callable(dump_nodes_fn):
+        return list(dump_nodes_fn())
+    return parse_ui_nodes(adb.dump_ui_xml())
+
+
+def _get_active_agent(adb: AdbClient) -> Optional[DroidAgentClient]:
+    ensure_fn = getattr(adb, "ensure_agent", None)
+    if callable(ensure_fn):
+        agent = ensure_fn()
+        if agent is not None:
+            return agent
+    return getattr(adb, "active_agent", None)
+
+
 def wait_for_completion(
     adb: AdbClient,
     profile: AppProfile,
@@ -843,9 +868,27 @@ def wait_for_completion(
 
     expected_pkg: Optional[str] = profile.package or eff_fg
     active_poll_step = 0
+    agent = _get_active_agent(adb) if sleep_fn is time.sleep else None
+    prefetched_nodes: Optional[List[UiNode]] = None
 
     if cfg.initial_sleep > 0:
-        sleep_fn(min(cfg.initial_sleep, cfg.timeout))
+        if agent is not None:
+            try:
+                init_timeout_ms = min(4000, max(700, int(cfg.timeout * 1000)))
+                init_min_ms = min(750, max(0, int(cfg.initial_sleep * 1000)))
+                _, q_nodes, _ = agent.wait_quiet(
+                    quiet_ms=650,
+                    timeout_ms=init_timeout_ms,
+                    min_wait_ms=init_min_ms,
+                    include_tree=True,
+                )
+                if q_nodes:
+                    prefetched_nodes = q_nodes
+            except AgentError:
+                agent = None
+                sleep_fn(min(cfg.initial_sleep, cfg.timeout))
+        else:
+            sleep_fn(min(cfg.initial_sleep, cfg.timeout))
 
     while True:
         elapsed = clock_fn() - start_ts
@@ -854,8 +897,11 @@ def wait_for_completion(
 
         polls += 1
         try:
-            xml_text = adb.dump_ui_xml()
-            nodes = parse_ui_nodes(xml_text)
+            if prefetched_nodes is not None:
+                nodes = prefetched_nodes
+                prefetched_nodes = None
+            else:
+                nodes = _dump_nodes(adb)
             consecutive_dump_errors = 0
             last_nodes = nodes
         except (AdbError, ValueError) as exc:
@@ -1061,7 +1107,30 @@ def wait_for_completion(
         rem = cfg.timeout - (clock_fn() - start_ts)
         if rem <= 0:
             break
-        sleep_fn(min(next_sleep, rem))
+        wait_sec = min(next_sleep, rem)
+        if agent is not None:
+            try:
+                if not is_busy and has_reply and not has_done_marker:
+                    # Without an explicit reply action toolbar (done_marker), require the full
+                    # poll_interval dwell so silent thinking/spinner pauses never trigger text_stable early.
+                    sleep_fn(wait_sec)
+                else:
+                    q_ms = 450 if (not is_busy and has_reply and has_done_marker) else 650
+                    min_ms = 350 if wait_sec >= 0.4 else max(50, int(wait_sec * 1000))
+                    t_ms = max(q_ms, int(wait_sec * 1000))
+                    _, q_nodes, _ = agent.wait_quiet(
+                        quiet_ms=q_ms,
+                        timeout_ms=t_ms,
+                        min_wait_ms=min(min_ms, t_ms),
+                        include_tree=True,
+                    )
+                    if q_nodes:
+                        prefetched_nodes = q_nodes
+            except AgentError:
+                agent = None
+                sleep_fn(wait_sec)
+        else:
+            sleep_fn(wait_sec)
 
     timeout_reason = (
         "STILL_GENERATING"

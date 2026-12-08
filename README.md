@@ -127,7 +127,7 @@ if not result.ok:
 python3 -m unittest discover -s tests -t . -v
 ```
 
-当前包含 **125 项离线单元测试**，覆盖本地 ADB `127.0.0.1:5037` 持久 Socket 通信与 Bonjour 重连、批次级输入法异常/信号强制恢复、`am start` 缓存拉起、控件匹配与安全拦截、自适应早探流式完成检测、异步无损 `compress_level=6` 多页裁剪及全量 CLI 子命令。
+当前包含 **132 项离线单元测试**，覆盖端侧 `droid-ui-agent.dex` 代理（`UiAutomation` 活树、`OnAccessibilityEvent` 事件等待、`ACTION_SET_TEXT` 零切输入法与自动回退、`deflate1` 零误差截屏与 CRC32 去重、`InputManager` 零末速拖拽、断链 3s 搜狗自愈看门狗）、本地 ADB `127.0.0.1:5037` 持久 Socket 通信与 Bonjour 重连、批次级输入法异常/信号强制恢复、`am start` 缓存拉起、控件匹配与安全拦截、自适应早探流式完成检测、异步无损 `compress_level=6` 多页裁剪及全量 CLI 子命令。
 
 ---
 

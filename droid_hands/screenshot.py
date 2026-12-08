@@ -5,11 +5,12 @@ import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 from PIL import Image, ImageChops, ImageStat
 
 from .adb import AdbClient, AdbError, preflight_device_state
+from .agent_client import AgentError, DroidAgentClient
 from .xml_ui import BlockerInfo, UiNode, detect_safety_or_blocker, parse_ui_nodes
 
 STANDARD_WIDTH = 1080
@@ -297,12 +298,46 @@ def _page_output_path(base_path: Path, page_idx: int, total_pages: int) -> Path:
 def _write_capture_files(
     cropped: Image.Image,
     target_out: Path,
-    png_bytes: bytes,
+    raw_payload: Union[bytes, Image.Image, None],
     target_raw: Optional[Path],
 ) -> None:
     cropped.save(target_out, format="PNG", compress_level=PNG_COMPRESS_LEVEL)
-    if target_raw is not None:
-        target_raw.write_bytes(png_bytes)
+    if target_raw is not None and raw_payload is not None:
+        if isinstance(raw_payload, Image.Image):
+            raw_payload.save(target_raw, format="PNG", compress_level=PNG_COMPRESS_LEVEL)
+        else:
+            target_raw.write_bytes(raw_payload)
+
+
+def _dump_nodes(adb: AdbClient) -> List[UiNode]:
+    dump_nodes_fn = getattr(adb, "dump_ui_nodes", None)
+    if callable(dump_nodes_fn):
+        return list(dump_nodes_fn())
+    return parse_ui_nodes(adb.dump_ui_xml())
+
+
+def _get_active_agent(adb: AdbClient) -> Optional[DroidAgentClient]:
+    ensure_fn = getattr(adb, "ensure_agent", None)
+    if callable(ensure_fn):
+        agent = ensure_fn()
+        if agent is not None:
+            return agent
+    return getattr(adb, "active_agent", None)
+
+
+def _top_content_signature(nodes: Sequence[UiNode]) -> Tuple[Tuple[str, int], ...]:
+    """Extract a compact top-viewport text signature to verify scroll-to-top without screenshots."""
+    sig: List[Tuple[str, int]] = []
+    for n in nodes:
+        if not n.is_visible or n.y1 < 240 or n.y1 > 1650:
+            continue
+        txt = (n.text or "").strip()
+        if not txt or len(txt) < 2:
+            continue
+        sig.append((txt[:48], n.y1 // 12))
+        if len(sig) >= 8:
+            break
+    return tuple(sig)
 
 
 def capture_clean(
@@ -369,7 +404,7 @@ def capture_clean(
             dump_err: Optional[Exception] = None
             for attempt in range(2):
                 try:
-                    nodes = parse_ui_nodes(adb.dump_ui_xml())
+                    nodes = _dump_nodes(adb)
                     dump_err = None
                     break
                 except (AdbError, ValueError) as exc:
@@ -401,29 +436,85 @@ def capture_clean(
 
     artifacts: List[ScreenshotArtifact] = []
     prev_cropped: Optional[Image.Image] = None
+    prev_frame_hash: str = ""
     pending_writes: List[Future] = []
+    agent = _get_active_agent(adb)
 
-    def capture_frame() -> Tuple[bytes, Image.Image, CropReport]:
+    def capture_frame(
+        check_hash: str = "",
+    ) -> Tuple[Union[bytes, Image.Image, None], Optional[Image.Image], Optional[CropReport], str, bool]:
+        nonlocal agent
+        if agent is not None:
+            try:
+                im_full, frame_hash, unchanged, _ = agent.screenshot_image(
+                    crop_top=0,
+                    crop_bottom=0,
+                    hash_top=CROP_TOP_DEFAULT,
+                    hash_bottom=STANDARD_HEIGHT - CROP_BOTTOM_NORMAL,
+                    fmt="deflate1",
+                    prev_hash=check_hash,
+                )
+                if unchanged:
+                    return None, None, None, frame_hash, True
+                assert im_full is not None
+                image, crop_report = crop_clean_image(im_full, mode=mode, top=top, bottom=bottom)
+                raw_obj: Union[Image.Image, None] = im_full.copy() if raw_base is not None else None
+                return raw_obj, image, crop_report, frame_hash, False
+            except AgentError:
+                agent = None
         data = adb.screencap_png()
         image, crop_report = crop_clean_image(load_png_bytes(data), mode=mode, top=top, bottom=bottom)
-        return data, image, crop_report
+        return data, image, crop_report, "", False
 
     pool: Optional[ThreadPoolExecutor] = (
         ThreadPoolExecutor(max_workers=min(4, scroll_pages)) if scroll_pages > 1 else None
     )
     try:
+        if scroll_to_top and max_top_swipes > 0 and agent is not None:
+            # Zero-screenshot scroll-to-top using in-memory UiAutomation tree (~30ms/check).
+            try:
+                sig_prev = _top_content_signature(agent.dump_nodes())
+                if sig_prev:
+                    for _ in range(max_top_swipes):
+                        agent.drag(*SCROLL_TOP_SWIPE, move_ms=160, hold_ms=45, steps=14)
+                        sleep_fn(min(0.18, scroll_wait))
+                        sig_cur = _top_content_signature(agent.dump_nodes())
+                        if sig_cur and sig_cur == sig_prev:
+                            break
+                        sig_prev = sig_cur
+                    scroll_to_top = False
+            except AgentError:
+                agent = None
+
         for page_idx in range(scroll_pages):
             if page_idx > 0:
-                adb.swipe(*SCROLL_DOWN_SWIPE, duration_ms=SCROLL_DOWN_DURATION_MS)
-                sleep_fn(scroll_wait)
+                if agent is not None:
+                    try:
+                        agent.drag(*SCROLL_DOWN_SWIPE, move_ms=180, hold_ms=55, steps=18)
+                        sleep_fn(min(scroll_wait, 0.22))
+                    except AgentError:
+                        agent = None
+                        adb.swipe(*SCROLL_DOWN_SWIPE, duration_ms=SCROLL_DOWN_DURATION_MS)
+                        sleep_fn(scroll_wait)
+                else:
+                    adb.swipe(*SCROLL_DOWN_SWIPE, duration_ms=SCROLL_DOWN_DURATION_MS)
+                    sleep_fn(scroll_wait)
 
-            png_bytes, cropped, report = capture_frame()
+            raw_payload, cropped, report, frame_hash, unchanged = capture_frame(
+                check_hash=prev_frame_hash if page_idx > 0 else ""
+            )
+            if unchanged and page_idx > 0:
+                # On-device CRC32 matched previous content viewport; hit bottom with 0 bytes transferred.
+                break
+            assert cropped is not None and report is not None
+
             if page_idx == 0 and scroll_to_top:
                 for _ in range(max_top_swipes):
                     previous = cropped
                     adb.swipe(*SCROLL_TOP_SWIPE, duration_ms=SCROLL_TOP_DURATION_MS)
                     sleep_fn(min(0.55, scroll_wait))
-                    png_bytes, cropped, report = capture_frame()
+                    raw_payload, cropped, report, frame_hash, _ = capture_frame()
+                    assert cropped is not None and report is not None
                     if _is_duplicate_scroll_frame(previous, cropped):
                         break
 
@@ -439,9 +530,9 @@ def capture_clean(
                 saved_raw = str(target_raw)
 
             if pool is not None:
-                pending_writes.append(pool.submit(_write_capture_files, cropped.copy(), target_out, png_bytes, target_raw))
+                pending_writes.append(pool.submit(_write_capture_files, cropped.copy(), target_out, raw_payload, target_raw))
             else:
-                _write_capture_files(cropped, target_out, png_bytes, target_raw)
+                _write_capture_files(cropped, target_out, raw_payload, target_raw)
 
             artifacts.append(
                 ScreenshotArtifact(
@@ -452,6 +543,7 @@ def capture_clean(
                 )
             )
             prev_cropped = cropped
+            prev_frame_hash = frame_hash
     finally:
         if pool is not None:
             pool.shutdown(wait=True)
