@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from .adb import (
     ADB_IME,
+    KNOWN_LAUNCH_ACTIVITIES,
     SOGOU_IME,
     AdbClient,
     AdbError,
@@ -35,6 +36,9 @@ from .apps import (
 )
 from .chat import ActionResult, ChatResult, SendResult, auto_chat, perform_agent_action, send_prompt, summarize_chat_readiness
 from .completion import (
+    ADAPTIVE_INITIAL_SLEEP,
+    ADAPTIVE_MARKER_CONFIRM_SLEEP,
+    ADAPTIVE_POLL_SCHEDULE,
     CompletionConfig,
     CompletionResult,
     count_done_markers,
@@ -46,6 +50,7 @@ from .screenshot import (
     CROP_BOTTOM_IME_BAR,
     CROP_BOTTOM_NORMAL,
     CROP_TOP_DEFAULT,
+    PNG_COMPRESS_LEVEL,
     SCROLL_DOWN_DURATION_MS,
     SCROLL_DOWN_SWIPE,
     SCROLL_TOP_DURATION_MS,
@@ -74,6 +79,11 @@ from .xml_ui import (
 
 __all__ = [
     "ADB_IME",
+    "ADAPTIVE_INITIAL_SLEEP",
+    "ADAPTIVE_MARKER_CONFIRM_SLEEP",
+    "ADAPTIVE_POLL_SCHEDULE",
+    "KNOWN_LAUNCH_ACTIVITIES",
+    "PNG_COMPRESS_LEVEL",
     "SOGOU_IME",
     "ActionResult",
     "AdbClient",

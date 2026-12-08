@@ -8,13 +8,32 @@ import select
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import threading
 import time
+import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Iterator, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
+
+_REAL_SUBPROCESS_RUN = subprocess.run
+
+DEFAULT_ADB_HOST = "127.0.0.1"
+DEFAULT_ADB_PORT = 5037
+_ADB_V2_MAX_STDIN_CHUNK = 32768
+_ADB_V2_ID_STDIN = 0
+_ADB_V2_ID_STDOUT = 1
+_ADB_V2_ID_STDERR = 2
+_ADB_V2_ID_EXIT = 3
+
+KNOWN_LAUNCH_ACTIVITIES: Dict[str, str] = {
+    "com.aliyun.tongyi": "com.aliyun.tongyi/com.ucpro.MainActivity",
+    "com.larus.nova": "com.larus.nova/com.larus.home.impl.alias.AliasActivity1",
+    "com.deepseek.chat": "com.deepseek.chat/.MainActivity",
+    "com.moonshot.kimichat": "com.moonshot.kimichat/.MainActivity",
+}
 
 ADB_IME = "com.android.adbkeyboard/.AdbIME"
 SOGOU_IME = "com.sohu.inputmethod.sogou.xiaomi/.SogouIME"
@@ -744,6 +763,348 @@ def preflight_device_state(
     return state
 
 
+class _AdbSocketUnavailable(OSError):
+    """ADB server on local TCP port is unreachable or rejected the transport before command dispatch."""
+
+
+class _AdbServiceRejected(RuntimeError):
+    """ADB server returned FAIL for a specific service (e.g. shell,v2,raw)."""
+
+
+class _AdbTransportInterrupted(OSError):
+    """ADB socket failed after a command was already dispatched to the device (never replay blindly)."""
+
+
+def _resolve_adb_server_addr(
+    adb_host: Optional[str] = None,
+    adb_port: Optional[int] = None,
+) -> Tuple[str, int]:
+    host = adb_host or os.environ.get("ANDROID_ADB_SERVER_ADDRESS") or DEFAULT_ADB_HOST
+    if adb_port is not None:
+        port = int(adb_port)
+    else:
+        raw_port = os.environ.get("ANDROID_ADB_SERVER_PORT")
+        try:
+            port = int(raw_port) if raw_port else DEFAULT_ADB_PORT
+        except ValueError:
+            port = DEFAULT_ADB_PORT
+    return host, port
+
+
+class _AdbSocketTransport:
+    """
+    Pure-stdlib local ADB server TCP transport (`127.0.0.1:5037`) supporting:
+    - Persistent `shell,v2,raw:` interactive shell reuse for low-latency commands
+    - One-shot `shell,v2,raw:<cmd>` and legacy `shell:<cmd>` fallback
+    - Raw binary `exec:<cmd>` streams (e.g. `exec:screencap -p`)
+    """
+
+    def __init__(self, serial: str, host: str = DEFAULT_ADB_HOST, port: int = DEFAULT_ADB_PORT) -> None:
+        self.serial = serial
+        self.host = host
+        self.port = port
+        self._lock = threading.Lock()
+        self._shell_sock: Optional[socket.socket] = None
+        self._v2_supported = True
+
+    @staticmethod
+    def _recv_exact(sock: socket.socket, count: int) -> bytes:
+        buf = bytearray()
+        while len(buf) < count:
+            chunk = sock.recv(count - len(buf))
+            if not chunk:
+                raise EOFError("Unexpected EOF on ADB socket")
+            buf.extend(chunk)
+        return bytes(buf)
+
+    @classmethod
+    def _send_adb_request(cls, sock: socket.socket, payload: str) -> None:
+        encoded = payload.encode("utf-8")
+        header = f"{len(encoded):04x}".encode("ascii")
+        sock.sendall(header + encoded)
+        status = cls._recv_exact(sock, 4)
+        if status == b"OKAY":
+            return
+        if status == b"FAIL":
+            len_hex = cls._recv_exact(sock, 4).decode("ascii", errors="replace")
+            try:
+                msg_len = int(len_hex, 16)
+            except ValueError:
+                msg_len = 0
+            reason = cls._recv_exact(sock, msg_len).decode("utf-8", errors="replace") if msg_len > 0 else ""
+            raise _AdbServiceRejected(reason or "ADB server returned FAIL")
+        raise _AdbSocketUnavailable(f"Unexpected ADB status prefix: {status!r}")
+
+    def _connect_service(self, service: str, timeout: float) -> socket.socket:
+        connect_timeout = max(0.5, min(float(timeout), 3.0))
+        try:
+            sock = socket.create_connection((self.host, self.port), timeout=connect_timeout)
+        except OSError as exc:
+            raise _AdbSocketUnavailable(f"Cannot connect to ADB server {self.host}:{self.port}: {exc}") from exc
+        try:
+            try:
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+            sock.settimeout(max(0.5, float(timeout)))
+            try:
+                self._send_adb_request(sock, f"host:transport:{self.serial}")
+            except _AdbServiceRejected as exc:
+                raise _AdbSocketUnavailable(f"ADB transport unavailable: {exc}") from exc
+            self._send_adb_request(sock, service)
+            return sock
+        except BaseException:
+            try:
+                sock.close()
+            except OSError:
+                pass
+            raise
+
+    @classmethod
+    def _read_v2_packet(cls, sock: socket.socket) -> Optional[Tuple[int, bytes]]:
+        hdr = bytearray()
+        while len(hdr) < 5:
+            chunk = sock.recv(5 - len(hdr))
+            if not chunk:
+                if not hdr:
+                    return None
+                raise EOFError("Truncated ADB v2 packet header")
+            hdr.extend(chunk)
+        pkt_id, plen = struct.unpack("<BI", bytes(hdr))
+        body = cls._recv_exact(sock, plen) if plen else b""
+        return pkt_id, body
+
+    @staticmethod
+    def _can_use_persistent(cmd: str) -> bool:
+        if not cmd or "\n" in cmd or "\r" in cmd or "screenrecord" in cmd:
+            return False
+        if cmd.rstrip().endswith("\\"):
+            return False
+        if re.search(r"(?<![&>])&(?!&|>)", cmd):
+            return False
+        if re.search(r"(?:^|[;&|]\s*)(?:exit|exec)\b", cmd):
+            return False
+        return True
+
+    def _close_shell_locked(self) -> None:
+        sock = self._shell_sock
+        self._shell_sock = None
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    def _is_socket_stale(self, sock: socket.socket) -> bool:
+        """Non-blocking probe: an idle persistent shell should never be readable before we write."""
+        try:
+            readable, _, errored = select.select([sock], [], [sock], 0.0)
+            return bool(readable or errored)
+        except (OSError, ValueError):
+            return True
+
+    def close(self) -> None:
+        with self._lock:
+            self._close_shell_locked()
+
+    def _run_persistent_shell(self, cmd: str, timeout: float) -> Tuple[str, str, int]:
+        deadline = time.monotonic() + float(timeout)
+        with self._lock:
+            if self._shell_sock is not None and self._is_socket_stale(self._shell_sock):
+                self._close_shell_locked()
+            if self._shell_sock is None:
+                self._shell_sock = self._connect_service("shell,v2,raw:", timeout)
+            sock = self._shell_sock
+            token = f"__DH_END_{uuid.uuid4().hex}__"
+            out_marker = f"{token}:".encode("ascii")
+            err_marker = f"{token}\n".encode("ascii")
+            wire = (
+                f"{cmd}\n__dh_rc=$?; "
+                f"printf '\\n{token}:%d\\n' \"$__dh_rc\"; "
+                f"printf '{token}\\n' >&2\n"
+            ).encode("utf-8")
+            out = bytearray()
+            err = bytearray()
+            out_done = False
+            err_done = False
+            parsed_rc = 0
+            raw_out = b""
+            raw_err = b""
+            try:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise socket.timeout("ADB shell timed out")
+                sock.settimeout(rem)
+                for off in range(0, len(wire), _ADB_V2_MAX_STDIN_CHUNK):
+                    chunk = wire[off : off + _ADB_V2_MAX_STDIN_CHUNK]
+                    sock.sendall(struct.pack("<BI", _ADB_V2_ID_STDIN, len(chunk)) + chunk)
+
+                while not (out_done and err_done):
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        raise socket.timeout("ADB shell timed out")
+                    sock.settimeout(rem)
+                    pkt = self._read_v2_packet(sock)
+                    if pkt is None:
+                        raise EOFError("Persistent ADB shell closed")
+                    pkt_id, body = pkt
+                    if pkt_id == _ADB_V2_ID_STDOUT:
+                        out.extend(body)
+                        if not out_done:
+                            idx = out.find(out_marker)
+                            if idx != -1:
+                                nl = out.find(b"\n", idx)
+                                if nl != -1:
+                                    rc_bytes = bytes(out[idx + len(out_marker) : nl]).strip()
+                                    parsed_rc = int(rc_bytes.decode("ascii"))
+                                    raw_out = bytes(out[:idx])
+                                    if raw_out.endswith(b"\n"):
+                                        raw_out = raw_out[:-1]
+                                    out_done = True
+                    elif pkt_id == _ADB_V2_ID_STDERR:
+                        err.extend(body)
+                        if not err_done:
+                            eidx = err.find(err_marker)
+                            if eidx != -1:
+                                raw_err = bytes(err[:eidx])
+                                err_done = True
+                    elif pkt_id == _ADB_V2_ID_EXIT:
+                        raise EOFError("Persistent ADB shell exited")
+                return (
+                    raw_out.decode("utf-8", errors="replace"),
+                    raw_err.decode("utf-8", errors="replace"),
+                    parsed_rc,
+                )
+            except socket.timeout:
+                self._close_shell_locked()
+                raise
+            except (EOFError, OSError, ValueError) as exc:
+                self._close_shell_locked()
+                raise _AdbTransportInterrupted(f"Persistent ADB shell disconnected mid-command: {exc}") from exc
+
+    def _run_oneshot_shell(self, cmd: str, timeout: float) -> Tuple[str, str, int]:
+        deadline = time.monotonic() + float(timeout)
+        if self._v2_supported:
+            try:
+                sock = self._connect_service(f"shell,v2,raw:{cmd}", timeout)
+            except _AdbServiceRejected:
+                self._v2_supported = False
+            else:
+                out = bytearray()
+                err = bytearray()
+                rc = 0
+                try:
+                    while True:
+                        rem = deadline - time.monotonic()
+                        if rem <= 0:
+                            raise socket.timeout("ADB shell timed out")
+                        sock.settimeout(rem)
+                        pkt = self._read_v2_packet(sock)
+                        if pkt is None:
+                            break
+                        pkt_id, body = pkt
+                        if pkt_id == _ADB_V2_ID_STDOUT:
+                            out.extend(body)
+                        elif pkt_id == _ADB_V2_ID_STDERR:
+                            err.extend(body)
+                        elif pkt_id == _ADB_V2_ID_EXIT and body:
+                            rc = body[0]
+                    return (
+                        bytes(out).decode("utf-8", errors="replace"),
+                        bytes(err).decode("utf-8", errors="replace"),
+                        rc,
+                    )
+                except socket.timeout:
+                    raise
+                except (EOFError, OSError) as exc:
+                    raise _AdbTransportInterrupted(f"ADB shell disconnected mid-command: {exc}") from exc
+                finally:
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+
+        sock = self._connect_service(f"shell:{cmd}", max(0.5, deadline - time.monotonic()))
+        chunks: List[bytes] = []
+        try:
+            while True:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise socket.timeout("ADB shell timed out")
+                sock.settimeout(rem)
+                data = sock.recv(65536)
+                if not data:
+                    break
+                chunks.append(data)
+        except socket.timeout:
+            raise
+        except OSError as exc:
+            raise _AdbTransportInterrupted(f"ADB legacy shell disconnected mid-command: {exc}") from exc
+        finally:
+            try:
+                sock.close()
+            except OSError:
+                pass
+        text = b"".join(chunks).decode("utf-8", errors="replace").replace("\r\n", "\n")
+        return text, "", 0
+
+    def run_shell(self, cmd: str, timeout: float) -> Tuple[str, str, int]:
+        if self._v2_supported and self._can_use_persistent(cmd):
+            try:
+                return self._run_persistent_shell(cmd, timeout)
+            except _AdbServiceRejected:
+                self._v2_supported = False
+        return self._run_oneshot_shell(cmd, timeout)
+
+    def run_exec_out(self, cmd: str, timeout: float) -> bytes:
+        deadline = time.monotonic() + float(timeout)
+        sock = self._connect_service(f"exec:{cmd}", timeout)
+        chunks: List[bytes] = []
+        try:
+            while True:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise socket.timeout("ADB exec-out timed out")
+                sock.settimeout(rem)
+                data = sock.recv(65536)
+                if not data:
+                    break
+                chunks.append(data)
+        finally:
+            try:
+                sock.close()
+            except OSError:
+                pass
+        return b"".join(chunks)
+
+
+def _am_start_failed(returncode: int, output: str) -> bool:
+    if returncode != 0:
+        return True
+    low = (output or "").lower()
+    return any(
+        tok in low
+        for tok in (
+            "error:",
+            "exception",
+            "does not exist",
+            "permission denial",
+            "unable to resolve",
+            "securityexception",
+        )
+    )
+
+
+def _parse_resolved_activity(output: str, package: str) -> Optional[str]:
+    for raw_line in reversed((output or "").splitlines()):
+        line = raw_line.strip()
+        if line.startswith(f"{package}/"):
+            comp = line.split()[0]
+            if re.fullmatch(r"[A-Za-z0-9_.]+/[A-Za-z0-9_.$]+", comp):
+                return comp
+    return None
+
+
 @dataclass
 class AdbClient:
     """
@@ -756,12 +1117,40 @@ class AdbClient:
     default_ime: str = SOGOU_IME
     adb_ime: str = ADB_IME
     runner: Optional[RunnerFn] = None
+    adb_host: Optional[str] = None
+    adb_port: Optional[int] = None
+    use_socket: Optional[bool] = None
 
     def __post_init__(self) -> None:
         if not self.serial or not self.serial.strip():
             raise ValueError("AdbClient requires an explicit non-empty device serial (`-s <SERIAL>`).")
+        custom_runner = self.runner is not None
         if self.runner is None:
             self.runner = subprocess.run
+        self._is_real_subprocess: bool = (not custom_runner) and (self.runner is _REAL_SUBPROCESS_RUN)
+        self._ime_session_depth: int = 0
+        self._launch_activity_cache: Dict[str, str] = {}
+        socket_enabled = self._is_real_subprocess if self.use_socket is None else bool(self.use_socket)
+        if socket_enabled:
+            host, port = _resolve_adb_server_addr(self.adb_host, self.adb_port)
+            self._socket_transport: Optional[_AdbSocketTransport] = _AdbSocketTransport(self.serial, host, port)
+        else:
+            self._socket_transport = None
+
+    def close(self) -> None:
+        transport = getattr(self, "_socket_transport", None)
+        if transport is not None:
+            transport.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    @property
+    def in_adb_ime_session(self) -> bool:
+        return getattr(self, "_ime_session_depth", 0) > 0
 
     @classmethod
     def connect(
@@ -778,11 +1167,46 @@ class AdbClient:
             serial=resolved_serial,
             adb_bin=resolved_bin,
             default_ime=default_ime,
-            runner=run_fn,
+            runner=runner,
         )
 
     def build_cmd(self, *args: str) -> List[str]:
         return [self.adb_bin, "-s", self.serial, *args]
+
+    def _run_via_socket(
+        self,
+        cmd: List[str],
+        args: Tuple[str, ...],
+        *,
+        timeout: float,
+        binary: bool,
+    ) -> Optional[subprocess.CompletedProcess]:
+        transport = self._socket_transport
+        if transport is None or len(args) < 2:
+            return None
+        op = args[0]
+        if op == "shell" and not binary:
+            shell_cmd = args[1] if len(args) == 2 else " ".join(args[1:])
+            try:
+                out, err, rc = transport.run_shell(shell_cmd, timeout=timeout)
+                return subprocess.CompletedProcess(cmd, rc, stdout=out, stderr=err)
+            except socket.timeout as exc:
+                raise subprocess.TimeoutExpired(cmd, timeout) from exc
+            except _AdbTransportInterrupted as exc:
+                # Command was already dispatched to device; never replay blindly via subprocess.
+                return subprocess.CompletedProcess(cmd, 255, stdout="", stderr=str(exc))
+            except (_AdbSocketUnavailable, _AdbServiceRejected, OSError):
+                return None
+        if op == "exec-out" and binary:
+            exec_cmd = args[1] if len(args) == 2 else " ".join(args[1:])
+            try:
+                data = transport.run_exec_out(exec_cmd, timeout=timeout)
+                return subprocess.CompletedProcess(cmd, 0, stdout=data, stderr=b"")
+            except socket.timeout as exc:
+                raise subprocess.TimeoutExpired(cmd, timeout) from exc
+            except (_AdbSocketUnavailable, _AdbServiceRejected, OSError):
+                return None
+        return None
 
     def run(
         self,
@@ -793,13 +1217,15 @@ class AdbClient:
     ) -> subprocess.CompletedProcess:
         cmd = self.build_cmd(*args)
         try:
-            proc = self.runner(
-                cmd,
-                capture_output=True,
-                text=not binary,
-                check=False,
-                timeout=timeout,
-            )
+            proc = self._run_via_socket(cmd, args, timeout=timeout, binary=binary)
+            if proc is None:
+                proc = self.runner(
+                    cmd,
+                    capture_output=True,
+                    text=not binary,
+                    check=False,
+                    timeout=timeout,
+                )
         except subprocess.TimeoutExpired as exc:
             raise AdbError(
                 "COMMAND_TIMEOUT",
@@ -896,8 +1322,55 @@ class AdbClient:
                 )
         return _query_individual_state(self, include_ime)
 
-    def launch_app(self, package: str) -> None:
+    def _resolve_launcher_activity(self, package: str) -> Optional[str]:
+        proc = self.shell(
+            f"cmd package resolve-activity --brief -c android.intent.category.LAUNCHER {package}",
+            timeout=8.0,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return None
+        return _parse_resolved_activity(proc.stdout or "", package)
+
+    def _try_am_start(self, component: str) -> bool:
+        proc = self.run("shell", "am", "start", "-n", component, timeout=15.0, check=False)
+        output = f"{proc.stdout or ''}\n{proc.stderr or ''}".strip()
+        return not _am_start_failed(proc.returncode, output)
+
+    def launch_app(
+        self,
+        package: str,
+        *,
+        activity: Optional[str] = None,
+        resolve_activity: Optional[bool] = None,
+    ) -> None:
         validate_package_name(package)
+        should_resolve = (
+            self._is_real_subprocess or self._socket_transport is not None
+            if resolve_activity is None
+            else bool(resolve_activity)
+        )
+        component: Optional[str] = None
+        if activity:
+            component = activity if "/" in activity else f"{package}/{activity}"
+        elif package in self._launch_activity_cache:
+            component = self._launch_activity_cache[package]
+        elif package in KNOWN_LAUNCH_ACTIVITIES:
+            component = KNOWN_LAUNCH_ACTIVITIES[package]
+        elif should_resolve:
+            component = self._resolve_launcher_activity(package)
+
+        if component:
+            if self._try_am_start(component):
+                self._launch_activity_cache[package] = component
+                return
+            self._launch_activity_cache.pop(package, None)
+            if should_resolve:
+                refreshed = self._resolve_launcher_activity(package)
+                if refreshed and refreshed != component and self._try_am_start(refreshed):
+                    self._launch_activity_cache[package] = refreshed
+                    return
+
         proc = self.run(
             "shell", "monkey", "-p", package, "-c", "android.intent.category.LAUNCHER", "1",
             timeout=15.0, check=False,
@@ -994,11 +1467,19 @@ class AdbClient:
     @contextmanager
     def adb_ime_session(self) -> Iterator[None]:
         """
-        Context manager enforcing the Chinese-input iron rule:
+        Re-entrant context manager enforcing the Chinese-input iron rule:
         switch to AdbIME before broadcasting Base64 text, and ALWAYS restore
-        SogouIME (`com.sohu.inputmethod.sogou.xiaomi/.SogouIME`) in `finally`
-        (plus SIGINT/SIGTERM handlers when on main thread).
+        SogouIME (`com.sohu.inputmethod.sogou.xiaomi/.SogouIME`) when the outermost
+        session exits (plus SIGINT/SIGTERM handlers when on main thread).
         """
+        if self._ime_session_depth > 0:
+            self._ime_session_depth += 1
+            try:
+                yield
+            finally:
+                self._ime_session_depth = max(0, self._ime_session_depth - 1)
+            return
+
         in_main_thread = threading.current_thread() is threading.main_thread()
         prev_sigint = None
         prev_sigterm = None
@@ -1015,6 +1496,7 @@ class AdbClient:
             nonlocal restored_in_signal
             # Restore original handlers immediately to prevent re-entrant recursion
             _restore_signal_handlers()
+            self._ime_session_depth = 0
             restored_in_signal = self.restore_default_ime()
             if signum == signal.SIGINT and callable(prev_sigint):
                 prev_sigint(signum, frame)
@@ -1027,13 +1509,18 @@ class AdbClient:
             signal.signal(signal.SIGTERM, _handle_signal)
 
         active_exc: Optional[BaseException] = None
+        entered = False
         try:
             self.set_ime(self.adb_ime)
+            self._ime_session_depth = 1
+            entered = True
             yield
         except BaseException as exc:
             active_exc = exc
             raise
         finally:
+            if entered:
+                self._ime_session_depth = max(0, self._ime_session_depth - 1)
             _restore_signal_handlers()
             restored = True if restored_in_signal else self.restore_default_ime()
             if not restored and active_exc is None:

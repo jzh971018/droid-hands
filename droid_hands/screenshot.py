@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import time
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -16,6 +17,7 @@ STANDARD_HEIGHT = 2340
 CROP_TOP_DEFAULT = 86
 CROP_BOTTOM_NORMAL = 2308   # 1080x2222: strips top MIUI status bar + bottom gesture bar
 CROP_BOTTOM_IME_BAR = 2212  # 1080x2126: strips top status bar + bottom `ADB Keyboard {ON}` #444444 banner & shadow
+PNG_COMPRESS_LEVEL = 6      # Lossless zlib level 6 (~5x faster than optimize=True, max_abs_diff == 0)
 ALREADY_CLEAN_SIZES = frozenset(
     {
         (STANDARD_WIDTH, CROP_BOTTOM_NORMAL - CROP_TOP_DEFAULT),
@@ -226,7 +228,7 @@ def crop_clean_file(
         im.load()
         cropped, report = crop_clean_image(im, mode=mode, top=top, bottom=bottom)
     dst.parent.mkdir(parents=True, exist_ok=True)
-    cropped.save(dst, format="PNG", optimize=True)
+    cropped.save(dst, format="PNG", compress_level=PNG_COMPRESS_LEVEL)
     return report
 
 
@@ -290,6 +292,17 @@ def _page_output_path(base_path: Path, page_idx: int, total_pages: int) -> Path:
     stem = base_path.stem
     suffix = base_path.suffix or ".png"
     return base_path.with_name(f"{stem}_p{page_idx + 1}{suffix}")
+
+
+def _write_capture_files(
+    cropped: Image.Image,
+    target_out: Path,
+    png_bytes: bytes,
+    target_raw: Optional[Path],
+) -> None:
+    cropped.save(target_out, format="PNG", compress_level=PNG_COMPRESS_LEVEL)
+    if target_raw is not None:
+        target_raw.write_bytes(png_bytes)
 
 
 def capture_clean(
@@ -375,7 +388,7 @@ def capture_clean(
         if blocker and blocker.reason == "PRIVACY_SCREEN_BLOCKED":
             raise PrivacyBlockedError(blocker)
 
-    if dismiss_keyboard:
+    if dismiss_keyboard and not getattr(adb, "in_adb_ime_session", False):
         ensure_hidden = getattr(adb, "ensure_soft_keyboard_hidden", None)
         if callable(ensure_hidden):
             ensure_hidden(sleep_fn=sleep_fn)
@@ -388,48 +401,62 @@ def capture_clean(
 
     artifacts: List[ScreenshotArtifact] = []
     prev_cropped: Optional[Image.Image] = None
+    pending_writes: List[Future] = []
 
     def capture_frame() -> Tuple[bytes, Image.Image, CropReport]:
         data = adb.screencap_png()
         image, crop_report = crop_clean_image(load_png_bytes(data), mode=mode, top=top, bottom=bottom)
         return data, image, crop_report
 
-    for page_idx in range(scroll_pages):
-        if page_idx > 0:
-            adb.swipe(*SCROLL_DOWN_SWIPE, duration_ms=SCROLL_DOWN_DURATION_MS)
-            sleep_fn(scroll_wait)
+    pool: Optional[ThreadPoolExecutor] = (
+        ThreadPoolExecutor(max_workers=min(4, scroll_pages)) if scroll_pages > 1 else None
+    )
+    try:
+        for page_idx in range(scroll_pages):
+            if page_idx > 0:
+                adb.swipe(*SCROLL_DOWN_SWIPE, duration_ms=SCROLL_DOWN_DURATION_MS)
+                sleep_fn(scroll_wait)
 
-        png_bytes, cropped, report = capture_frame()
-        if page_idx == 0 and scroll_to_top:
-            for _ in range(max_top_swipes):
-                previous = cropped
-                adb.swipe(*SCROLL_TOP_SWIPE, duration_ms=SCROLL_TOP_DURATION_MS)
-                sleep_fn(min(0.55, scroll_wait))
-                png_bytes, cropped, report = capture_frame()
-                if _is_duplicate_scroll_frame(previous, cropped):
-                    break
+            png_bytes, cropped, report = capture_frame()
+            if page_idx == 0 and scroll_to_top:
+                for _ in range(max_top_swipes):
+                    previous = cropped
+                    adb.swipe(*SCROLL_TOP_SWIPE, duration_ms=SCROLL_TOP_DURATION_MS)
+                    sleep_fn(min(0.55, scroll_wait))
+                    png_bytes, cropped, report = capture_frame()
+                    if _is_duplicate_scroll_frame(previous, cropped):
+                        break
 
-        if prev_cropped is not None and _is_duplicate_scroll_frame(prev_cropped, cropped):
-            # Scroll hit the bottom of the conversation; avoid saving duplicate frames
-            break
+            if prev_cropped is not None and _is_duplicate_scroll_frame(prev_cropped, cropped):
+                # Scroll hit the bottom of the conversation; avoid saving duplicate frames
+                break
 
-        target_out = _page_output_path(out_base, page_idx, scroll_pages)
-        cropped.save(target_out, format="PNG", optimize=True)
+            target_out = _page_output_path(out_base, page_idx, scroll_pages)
+            target_raw: Optional[Path] = None
+            saved_raw: Optional[str] = None
+            if raw_base is not None:
+                target_raw = _page_output_path(raw_base, page_idx, scroll_pages)
+                saved_raw = str(target_raw)
 
-        saved_raw: Optional[str] = None
-        if raw_base is not None:
-            target_raw = _page_output_path(raw_base, page_idx, scroll_pages)
-            target_raw.write_bytes(png_bytes)
-            saved_raw = str(target_raw)
+            if pool is not None:
+                pending_writes.append(pool.submit(_write_capture_files, cropped.copy(), target_out, png_bytes, target_raw))
+            else:
+                _write_capture_files(cropped, target_out, png_bytes, target_raw)
 
-        artifacts.append(
-            ScreenshotArtifact(
-                path=str(target_out),
-                crop=report,
-                page_index=page_idx,
-                raw_path=saved_raw,
+            artifacts.append(
+                ScreenshotArtifact(
+                    path=str(target_out),
+                    crop=report,
+                    page_index=page_idx,
+                    raw_path=saved_raw,
+                )
             )
-        )
-        prev_cropped = cropped
+            prev_cropped = cropped
+    finally:
+        if pool is not None:
+            pool.shutdown(wait=True)
+
+    for fut in pending_writes:
+        fut.result()
 
     return artifacts

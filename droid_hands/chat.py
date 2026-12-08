@@ -51,6 +51,8 @@ class SendResult:
     blocker: Optional[BlockerInfo] = None
     ui_digest: List[Dict[str, Any]] = field(default_factory=list)
     last_nodes: Tuple[UiNode, ...] = field(default=(), repr=False)
+    device_state: Optional[DeviceStateSnapshot] = field(default=None, repr=False)
+    keyboard_hidden: Optional[bool] = field(default=None, repr=False)
 
     def to_dict(self) -> Dict[str, Any]:
         out: Dict[str, Any] = {
@@ -198,9 +200,13 @@ class ActionResult:
     dump_warning: Optional[str] = None
     ui_phase: Optional[str] = None
     tapped_xy: Optional[Tuple[int, int]] = None
+    last_nodes: Tuple[UiNode, ...] = field(default=(), repr=False)
+    device_state: Optional[DeviceStateSnapshot] = field(default=None, repr=False)
 
     def to_dict(self) -> Dict[str, Any]:
         data = asdict(self)
+        data.pop("last_nodes", None)
+        data.pop("device_state", None)
         for key in ("readiness", "ui_digest", "blocker", "dump_warning", "ui_phase", "tapped_xy"):
             if data[key] is None:
                 del data[key]
@@ -246,9 +252,12 @@ def perform_agent_action(
     def result(status: str, reason: str, nodes: Optional[List[UiNode]] = None,
                blocker: Optional[BlockerInfo] = None, warning: Optional[str] = None,
                ui_phase: Optional[str] = None) -> ActionResult:
+        fresh_post = status == "acted" and ui_phase != "before_action"
         return ActionResult(
             ok=status == "acted", status=status, reason=reason, serial=adb.serial,
             blocker=blocker, dump_warning=warning, ui_phase=ui_phase, tapped_xy=executed_tap,
+            last_nodes=tuple(nodes) if (fresh_post and nodes is not None) else (),
+            device_state=state if fresh_post else None,
             **inspection_fields(state, nodes, max_items, blocker=blocker),
         )
 
@@ -355,19 +364,28 @@ def send_prompt(
     click_send: bool = True,
     wake: bool = False,
     sleep_fn: Callable[[float], None] = time.sleep,
+    *,
+    initial_state: Optional[DeviceStateSnapshot] = None,
+    initial_nodes: Optional[Sequence[UiNode]] = None,
+    before_send: Optional[Callable[[], None]] = None,
+    restore_ime_before_send: bool = False,
 ) -> SendResult:
     """
     Send a UTF-8 prompt into an already-open chat screen while enforcing the Code-vs-Agent boundary:
     - Never launches apps, clicks splash popups, or guesses blind coordinates when controls are missing.
     - Handles Doubao's exact `content-desc="文本输入"` voice->keyboard switch safely.
     - Blocks `ADB_INPUT_B64` append corruption if leftover non-placeholder draft text is in the input box.
-    - Guarantees immediate restoration of `SogouIME` in `finally` right after tapping Send.
+    - Guarantees immediate restoration of `SogouIME` in `finally` right after tapping Send (or upon exiting
+      an outer batch `adb_ime_session()`).
     """
     if not prompt or not prompt.strip():
         raise ValueError("prompt must be a non-empty string.")
 
-    # 1. Screen wake & lockscreen check
-    state = preflight_device_state(adb, wake, sleep_fn)
+    # 1. Screen wake & lockscreen check (reuse verified preflight state if provided)
+    if initial_state is not None and not (wake and initial_state.wakefulness in ("Asleep", "Dozing")):
+        state = initial_state
+    else:
+        state = preflight_device_state(adb, wake, sleep_fn)
     if state.wakefulness in ("Asleep", "Dozing"):
         return SendResult(
             ok=False,
@@ -447,20 +465,23 @@ def send_prompt(
     )
     expected_pkg: Optional[str] = effective_profile.package or fg_pkg
 
-    # 3. Inspect current UI XML & check safety/privacy/modal blockers
-    try:
-        nodes = parse_ui_nodes(adb.dump_ui_xml())
-    except (AdbError, ValueError) as exc:
-        return SendResult(
-            ok=False,
-            status="needs_agent",
-            reason="UI_DUMP_UNAVAILABLE",
-            serial=adb.serial,
-            app=profile.name,
-            package=fg_pkg,
-            ime_restored=True,
-            message=f"Could not inspect current UI tree before typing: {exc}",
-        )
+    # 3. Inspect current UI XML & check safety/privacy/modal blockers (reuse prefetched nodes when available)
+    if initial_nodes:
+        nodes = list(initial_nodes)
+    else:
+        try:
+            nodes = parse_ui_nodes(adb.dump_ui_xml())
+        except (AdbError, ValueError) as exc:
+            return SendResult(
+                ok=False,
+                status="needs_agent",
+                reason="UI_DUMP_UNAVAILABLE",
+                serial=adb.serial,
+                app=profile.name,
+                package=fg_pkg,
+                ime_restored=True,
+                message=f"Could not inspect current UI tree before typing: {exc}",
+            )
 
     blocker = detect_safety_or_blocker(nodes, foreground_pkg=fg_pkg, check_privacy=True)
     if blocker is not None:
@@ -520,6 +541,15 @@ def send_prompt(
     # 4. Locate input target (including Doubao voice->text mode switch)
     kind, target = find_input_target(nodes, effective_profile)
     switched = kind == "switch_to_text"
+    in_outer_ime_session = bool(getattr(adb, "in_adb_ime_session", False))
+    if restore_ime_before_send and in_outer_ime_session:
+        raise ValueError(
+            "restore_ime_before_send=True cannot be used inside an active outer adb_ime_session(); "
+            "exit the batch IME session before calling send_prompt()."
+        )
+    latest_state: DeviceStateSnapshot = state
+    dismissed_before_send = False
+    keyboard_hidden: Optional[bool] = None
     with ExitStack() as session:
         if switched and target is not None:
             session.enter_context(adb.adb_ime_session())
@@ -618,7 +648,9 @@ def send_prompt(
             return False
 
         def _check_post_type_drift(cur_nodes: List[UiNode], stage: str) -> Optional[SendResult]:
+            nonlocal latest_state
             current_state = query_device_state(adb)
+            latest_state = current_state
             if current_state.notification_shade_open:
                 return SendResult(
                     ok=False,
@@ -857,16 +889,49 @@ def send_prompt(
             )
 
         send_xy = send_btn.center
+        if restore_ime_before_send:
+            # Restore SogouIME and collapse any popped soft keyboard BEFORE `before_send()`
+            # (e.g. starting screenrecord) so the `ADB Keyboard {ON}` banner never enters video.
+            session.close()
+            dismiss_fn = getattr(adb, "dismiss_soft_keyboard_if_shown", None)
+            if callable(dismiss_fn):
+                sleep_fn(0.2)
+                kb_state = dismiss_fn(sleep_fn=sleep_fn)
+                if hasattr(kb_state, "full_soft_keyboard_shown"):
+                    keyboard_hidden = not bool(kb_state.full_soft_keyboard_shown)
+            dismissed_before_send = True
+            for dump_attempt in range(2):
+                try:
+                    clean_nodes = parse_ui_nodes(adb.dump_ui_xml())
+                    clean_send = find_send_button(clean_nodes, effective_profile)
+                    if clean_send is not None:
+                        send_xy = clean_send.center
+                        typed_nodes = clean_nodes
+                    break
+                except AdbError as exc:
+                    if exc.code == "UI_DUMP_IDLE_BUSY" and dump_attempt == 0:
+                        sleep_fn(0.35)
+                        continue
+                    break
+                except ValueError:
+                    break
+        if before_send is not None:
+            before_send()
         adb.tap(*send_xy)
         sleep_fn(0.3)
 
-    # Upon exiting `with adb.adb_ime_session():`, SogouIME is ALREADY restored!
-    # If the chat app kept EditText focus after Send and SogouIME popped up its full virtual keyboard,
-    # collapse it once via `dumpsys input_method` verification (never blind-pressing BACK when hidden).
-    dismiss_fn = getattr(adb, "dismiss_soft_keyboard_if_shown", None)
-    if callable(dismiss_fn):
-        sleep_fn(0.2)
-        dismiss_fn(sleep_fn=sleep_fn)
+    # Upon exiting `with adb.adb_ime_session():`, SogouIME is ALREADY restored (unless owned by an outer
+    # batch `adb_ime_session()`). If the chat app kept EditText focus after Send and SogouIME popped up
+    # its full virtual keyboard, collapse it once via `dumpsys input_method` verification.
+    if in_outer_ime_session or getattr(adb, "in_adb_ime_session", False):
+        keyboard_hidden = True
+    elif not dismissed_before_send:
+        dismiss_fn = getattr(adb, "dismiss_soft_keyboard_if_shown", None)
+        if callable(dismiss_fn):
+            sleep_fn(0.2)
+            kb_state = dismiss_fn(sleep_fn=sleep_fn)
+            if hasattr(kb_state, "full_soft_keyboard_shown"):
+                keyboard_hidden = not bool(kb_state.full_soft_keyboard_shown)
     return SendResult(
         ok=True,
         status="sent",
@@ -880,6 +945,8 @@ def send_prompt(
         baseline_texts=tuple(baseline_texts),
         baseline_done_count=baseline_done_count,
         last_nodes=tuple(typed_nodes),
+        device_state=latest_state,
+        keyboard_hidden=keyboard_hidden,
     )
 
 
@@ -929,11 +996,14 @@ def auto_chat(
     clock_fn: Callable[[], float] = time.monotonic,
     scroll_to_top: bool = False,
     max_top_swipes: int = 6,
+    *,
+    initial_state: Optional[DeviceStateSnapshot] = None,
+    initial_nodes: Optional[Sequence[UiNode]] = None,
 ) -> ChatResult:
     """
     End-to-end token-saving pipeline:
       1. `send_prompt` (XML-verified input + Base64 broadcast + XML-verified Send + immediate SogouIME restore)
-      2. `wait_for_completion` (initial quiet sleep + low-frequency XML stability/marker polling in Python)
+      2. `wait_for_completion` (adaptive early-probe XML stability/marker polling in Python)
       3. `capture_clean` (lossless `exec-out screencap -p` + privacy check + auto 2308/2212 pure crop)
     """
     if scroll_pages < 1 or max_top_swipes < 0:
@@ -941,6 +1011,11 @@ def auto_chat(
     overall_start = clock_fn()
     ime_restored = False
     try:
+        send_kwargs: Dict[str, Any] = {}
+        if initial_state is not None:
+            send_kwargs["initial_state"] = initial_state
+        if initial_nodes:
+            send_kwargs["initial_nodes"] = initial_nodes
         send_res = send_prompt(
             adb=adb,
             prompt=prompt,
@@ -949,6 +1024,7 @@ def auto_chat(
             click_send=True,
             wake=wake,
             sleep_fn=sleep_fn,
+            **send_kwargs,
         )
         ime_restored = send_res.ime_restored
         if not send_res.ok:
@@ -983,6 +1059,9 @@ def auto_chat(
             poll_interval=poll_interval,
             timeout=timeout,
         )
+        wait_kwargs: Dict[str, Any] = {}
+        if getattr(send_res, "device_state", None) is not None:
+            wait_kwargs["initial_state"] = send_res.device_state
         comp_res: CompletionResult = wait_for_completion(
             adb=adb,
             profile=profile,
@@ -994,6 +1073,7 @@ def auto_chat(
             wake=wake,
             sleep_fn=sleep_fn,
             clock_fn=clock_fn,
+            **wait_kwargs,
         )
 
         if not comp_res.ok:
@@ -1041,6 +1121,7 @@ def auto_chat(
                 scroll_to_top=scroll_to_top,
                 max_top_swipes=max_top_swipes,
                 wake=wake,
+                dismiss_keyboard=(getattr(send_res, "keyboard_hidden", None) is not True),
                 sleep_fn=sleep_fn,
             )
         except PrivacyBlockedError as exc:
@@ -1096,5 +1177,5 @@ def auto_chat(
             screenshots=tuple(shots),
         )
     finally:
-        if not ime_restored:
+        if not ime_restored and not getattr(adb, "in_adb_ime_session", False):
             adb.restore_default_ime()

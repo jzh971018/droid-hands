@@ -340,12 +340,19 @@ def count_done_markers(
     return count
 
 
+ADAPTIVE_INITIAL_SLEEP: float = 3.0
+ADAPTIVE_POLL_SCHEDULE: Tuple[float, ...] = (1.5, 2.0, 2.5, 3.0, 3.5, 4.0)
+ADAPTIVE_MARKER_CONFIRM_SLEEP: float = 1.5
+
+
 @dataclass(frozen=True)
 class CompletionConfig:
     """
-    Low-frequency polling configuration to save host resources and zero LLM tokens.
-    Matches empirical MIUI uiautomator dump characteristics (2~5s/dump):
-    sleep 14~22s first, then poll every 3.5~6s.
+    Streaming completion polling configuration running completely inside Python (zero LLM tokens).
+    Defaults via `for_profile()` use adaptive early probing (`3.0s` initial sleep + progressive
+    backoff) for fast short-answer detection while keeping conservative multi-poll stability
+    intervals for long replies / thinking pauses. Explicit `initial_sleep` / `poll_interval`
+    overrides remain fully supported.
     """
 
     initial_sleep: float = 15.0
@@ -355,6 +362,13 @@ class CompletionConfig:
     stable_polls_with_marker: int = 1
     stable_polls_text_only: int = 2
     max_consecutive_dump_errors: int = 4
+    adaptive_poll_schedule: Tuple[float, ...] = ()
+
+    def next_active_poll_sleep(self, step: int) -> float:
+        if not self.adaptive_poll_schedule:
+            return self.poll_interval
+        idx = max(0, min(int(step), len(self.adaptive_poll_schedule) - 1))
+        return min(self.poll_interval, self.adaptive_poll_schedule[idx])
 
     @classmethod
     def for_profile(
@@ -363,9 +377,24 @@ class CompletionConfig:
         initial_sleep: Optional[float] = None,
         poll_interval: Optional[float] = None,
         timeout: Optional[float] = None,
+        *,
+        adaptive: Optional[bool] = None,
     ) -> "CompletionConfig":
-        init_s = profile.initial_sleep if initial_sleep is None else float(initial_sleep)
-        poll_s = profile.poll_interval if poll_interval is None else float(poll_interval)
+        use_adaptive = (
+            initial_sleep is None and poll_interval is None
+            if adaptive is None
+            else bool(adaptive)
+        )
+        if use_adaptive:
+            init_s = ADAPTIVE_INITIAL_SLEEP if initial_sleep is None else float(initial_sleep)
+            poll_s = profile.poll_interval if poll_interval is None else float(poll_interval)
+            schedule = tuple(min(step, poll_s) for step in ADAPTIVE_POLL_SCHEDULE)
+            confirm_s = min(ADAPTIVE_MARKER_CONFIRM_SLEEP, poll_s)
+        else:
+            init_s = profile.initial_sleep if initial_sleep is None else float(initial_sleep)
+            poll_s = profile.poll_interval if poll_interval is None else float(poll_interval)
+            schedule = ()
+            confirm_s = 2.0
         tout_s = profile.timeout if timeout is None else float(timeout)
         if init_s < 0:
             raise ValueError("initial_sleep must be >= 0.")
@@ -377,6 +406,8 @@ class CompletionConfig:
             initial_sleep=init_s,
             poll_interval=poll_s,
             timeout=tout_s,
+            marker_confirm_sleep=confirm_s,
+            adaptive_poll_schedule=schedule,
         )
 
 
@@ -757,7 +788,10 @@ def wait_for_completion(
     last_was_busy = False
     saw_any_reply = False
 
-    state = initial_state or preflight_device_state(adb, wake, sleep_fn)
+    if initial_state is not None and not (wake and initial_state.wakefulness in ("Asleep", "Dozing")):
+        state = initial_state
+    else:
+        state = preflight_device_state(adb, wake, sleep_fn)
     screen_err = _screen_error(state)
     if screen_err is not None:
         return CompletionResult(
@@ -808,6 +842,7 @@ def wait_for_completion(
         )
 
     expected_pkg: Optional[str] = profile.package or eff_fg
+    active_poll_step = 0
 
     if cfg.initial_sleep > 0:
         sleep_fn(min(cfg.initial_sleep, cfg.timeout))
@@ -829,7 +864,8 @@ def wait_for_completion(
             last_signature = None
             last_was_busy = isinstance(exc, AdbError) and exc.code == "UI_DUMP_IDLE_BUSY"
             if not last_was_busy:
-                screen_err = _screen_error(preflight_device_state(adb, wake, sleep_fn))
+                state = preflight_device_state(adb, wake, sleep_fn)
+                screen_err = _screen_error(state)
                 if screen_err is not None:
                     return CompletionResult(
                         ok=False,
@@ -855,23 +891,38 @@ def wait_for_completion(
             rem = cfg.timeout - (clock_fn() - start_ts)
             if rem <= 0:
                 break
-            sleep_fn(min(cfg.poll_interval, rem))
+            err_sleep = cfg.next_active_poll_sleep(active_poll_step)
+            active_poll_step += 1
+            sleep_fn(min(err_sleep, rem))
             continue
 
-        state = preflight_device_state(adb, wake, sleep_fn)
-        screen_err = _screen_error(state)
-        if screen_err is not None:
-            return CompletionResult(
-                ok=False,
-                status="needs_agent",
-                reason=screen_err[0],
-                elapsed_sec=clock_fn() - start_ts,
-                polls=polls,
-                message=screen_err[1],
-                ui_digest=build_ui_digest(nodes),
-                last_nodes=tuple(nodes),
-            )
-        poll_fg = state.foreground_package
+        drifted_pkg, next_expected_pkg = _inspect_nodes_package_drift(nodes, expected_pkg)
+        has_systemui_body = any(
+            n.is_visible and n.package == "com.android.systemui" and n.y2 > 225 for n in nodes
+        )
+        needs_state_check = (
+            polls == 1
+            or not nodes
+            or drifted_pkg is not None
+            or has_systemui_body
+        )
+        if needs_state_check:
+            state = preflight_device_state(adb, wake, sleep_fn)
+            screen_err = _screen_error(state)
+            if screen_err is not None:
+                return CompletionResult(
+                    ok=False,
+                    status="needs_agent",
+                    reason=screen_err[0],
+                    elapsed_sec=clock_fn() - start_ts,
+                    polls=polls,
+                    message=screen_err[1],
+                    ui_digest=build_ui_digest(nodes),
+                    last_nodes=tuple(nodes),
+                )
+            poll_fg = state.foreground_package
+        else:
+            poll_fg = next_expected_pkg or expected_pkg or state.foreground_package
 
         blocker = detect_safety_or_blocker(
             nodes,
@@ -921,7 +972,7 @@ def wait_for_completion(
                 observed_package=poll_fg,
             )
 
-        drifted_pkg, expected_pkg = _inspect_nodes_package_drift(nodes, expected_pkg)
+        expected_pkg = next_expected_pkg
         if drifted_pkg is not None:
             return CompletionResult(
                 ok=False,
@@ -965,7 +1016,8 @@ def wait_for_completion(
         if is_busy or not has_reply:
             stable_intervals = 0
             last_signature = signature if has_reply else None
-            next_sleep = cfg.poll_interval
+            next_sleep = cfg.next_active_poll_sleep(active_poll_step)
+            active_poll_step += 1
         else:
             if last_signature is not None and signature == last_signature:
                 stable_intervals += 1
