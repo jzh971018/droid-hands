@@ -1,13 +1,24 @@
 from __future__ import annotations
 
+import logging
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
-from .adb import AdbClient, AdbError, DeviceStateSnapshot, preflight_device_state, query_device_state, validate_package_name
-from .agent_client import AgentError, DroidAgentClient
+from .adb import (
+    AdbClient,
+    AdbError,
+    DeviceStateSnapshot,
+    dump_ui_nodes as _dump_nodes,
+    get_active_agent as _get_active_agent,
+    preflight_device_state,
+    query_device_state,
+    validate_package_name,
+)
+from .agent_client import AgentError
 from .apps import DOUBAO_PROFILE, PROFILES_BY_NAME, AppProfile, resolve_profile
 from .completion import (
     CompletionConfig,
@@ -20,6 +31,7 @@ from .completion import (
     has_active_busy_control,
     wait_for_completion,
 )
+from .screenrecord import DEFAULT_RECORD_BIT_RATE, create_recorder, scroll_recording_to_bottom
 from .screenshot import PrivacyBlockedError, ScreenshotArtifact, capture_clean
 from .xml_ui import (
     NON_CHAT_SYSTEM_PACKAGES,
@@ -31,24 +43,7 @@ from .xml_ui import (
     find_send_button,
     inspect_input_emptiness,
     is_ime_package,
-    parse_ui_nodes,
 )
-
-
-def _dump_nodes(adb: AdbClient) -> List[UiNode]:
-    dump_nodes_fn = getattr(adb, "dump_ui_nodes", None)
-    if callable(dump_nodes_fn):
-        return list(dump_nodes_fn())
-    return parse_ui_nodes(adb.dump_ui_xml())
-
-
-def _get_active_agent(adb: AdbClient) -> Optional[DroidAgentClient]:
-    ensure_fn = getattr(adb, "ensure_agent", None)
-    if callable(ensure_fn):
-        agent = ensure_fn()
-        if agent is not None:
-            return agent
-    return getattr(adb, "active_agent", None)
 
 
 @dataclass(frozen=True)
@@ -109,6 +104,7 @@ class ChatResult:
     reply_preview: str = ""
     message: str = ""
     screenshots: Tuple[ScreenshotArtifact, ...] = ()
+    video_path: Optional[str] = None
     diagnostic_screenshot: Optional[str] = None
     blocker: Optional[BlockerInfo] = None
     ui_digest: List[Dict[str, Any]] = field(default_factory=list)
@@ -133,6 +129,8 @@ class ChatResult:
             out["reply_preview"] = self.reply_preview
         if self.screenshots:
             out["screenshots"] = [s.to_dict() for s in self.screenshots]
+        if self.video_path:
+            out["video_path"] = self.video_path
         if self.diagnostic_screenshot:
             out["diagnostic_screenshot"] = self.diagnostic_screenshot
         if self.blocker:
@@ -1107,23 +1105,64 @@ def auto_chat(
     *,
     initial_state: Optional[DeviceStateSnapshot] = None,
     initial_nodes: Optional[Sequence[UiNode]] = None,
+    record_out_path: Optional[Path] = None,
+    record_seconds: int = 120,
+    record_bit_rate: int = DEFAULT_RECORD_BIT_RATE,
+    record_tail_seconds: float = 1.5,
+    record_scroll_to_bottom: bool = True,
+    record_backend: str = "auto",
+    scrcpy_bin: str = "",
+    verify_video: bool = True,
 ) -> ChatResult:
     """
     End-to-end token-saving pipeline:
       1. `send_prompt` (XML-verified input + Base64 broadcast + XML-verified Send + immediate SogouIME restore)
-      2. `wait_for_completion` (adaptive early-probe XML stability/marker polling in Python)
-      3. `capture_clean` (lossless `exec-out screencap -p` + privacy check + auto 2308/2212 pure crop)
+      2. Optional clean screen recording (`scrcpy` live H.264 or fallback `screenrecord`) started right after
+         IME restoration and before tapping Send, with smooth zero-velocity long-answer showcase scrolling
+      3. `wait_for_completion` (adaptive early-probe XML stability/marker polling in Python)
+      4. `capture_clean` (lossless `exec-out screencap -p` + privacy check + auto 2308/2212 pure crop)
     """
     if scroll_pages < 1 or max_top_swipes < 0:
         raise ValueError("scroll_pages must be >= 1 and max_top_swipes must be >= 0.")
+    if record_out_path is not None and record_tail_seconds < 0:
+        raise ValueError("record_tail_seconds must be >= 0.")
     overall_start = clock_fn()
     ime_restored = False
+    video_out: Optional[Path] = Path(record_out_path) if record_out_path is not None else None
+    recorder = None
+    rec_started = False
+    rec_started_at = 0.0
+    rec_succeeded = False
+    pull_future = None
+
+    if video_out is not None:
+        recorder = create_recorder(
+            adb,
+            video_out,
+            seconds=record_seconds,
+            bit_rate=record_bit_rate,
+            probe=verify_video,
+            sleep=sleep_fn,
+            backend=record_backend,
+            scrcpy_bin=scrcpy_bin,
+        )
+
+    def _start_recording() -> None:
+        nonlocal rec_started, rec_started_at
+        if recorder is not None and not rec_started:
+            recorder.start()
+            rec_started = True
+            rec_started_at = clock_fn()
+
     try:
         send_kwargs: Dict[str, Any] = {}
         if initial_state is not None:
             send_kwargs["initial_state"] = initial_state
         if initial_nodes:
             send_kwargs["initial_nodes"] = initial_nodes
+        if recorder is not None:
+            send_kwargs["before_send"] = _start_recording
+            send_kwargs["restore_ime_before_send"] = True
         send_res = send_prompt(
             adb=adb,
             prompt=prompt,
@@ -1159,6 +1198,9 @@ def auto_chat(
                 blocker=send_res.blocker,
                 ui_digest=send_res.ui_digest,
             )
+
+        if recorder is not None and not rec_started:
+            _start_recording()
 
         profile = resolve_profile(send_res.app, foreground_package=send_res.package)
         comp_cfg = CompletionConfig.for_profile(
@@ -1216,22 +1258,67 @@ def auto_chat(
                 ui_digest=comp_res.ui_digest,
             )
 
+        known_nodes = comp_res.last_nodes
+        if recorder is not None:
+            if record_scroll_to_bottom:
+                remaining_budget = (
+                    record_seconds
+                    - max(0.0, clock_fn() - rec_started_at)
+                    - max(record_tail_seconds, 1.0)
+                    - 3.0
+                )
+                _, scrolled_nodes = scroll_recording_to_bottom(
+                    adb,
+                    profile,
+                    initial_nodes=comp_res.last_nodes,
+                    foreground_pkg=send_res.package or profile.package or "",
+                    sleep_fn=sleep_fn,
+                    clock_fn=clock_fn,
+                    max_seconds=max(0.0, remaining_budget),
+                )
+                if scrolled_nodes:
+                    known_nodes = tuple(scrolled_nodes)
+            if record_tail_seconds > 0:
+                sleep_fn(record_tail_seconds)
+            recorder.stop(verify_running=True)
+
         try:
-            shots = capture_clean(
-                adb=adb,
-                out_path=Path(out_path),
-                mode=crop_mode,
-                check_privacy=True,
-                known_nodes=comp_res.last_nodes if comp_res.last_nodes else None,
-                foreground_pkg=send_res.package,
-                raw_out_path=Path(raw_out_path) if raw_out_path else None,
-                scroll_pages=scroll_pages,
-                scroll_to_top=scroll_to_top,
-                max_top_swipes=max_top_swipes,
-                wake=wake,
-                dismiss_keyboard=(getattr(send_res, "keyboard_hidden", None) is not True),
-                sleep_fn=sleep_fn,
-            )
+            if recorder is not None:
+                with ThreadPoolExecutor(max_workers=1) as pull_pool:
+                    pull_future = pull_pool.submit(recorder.pull_and_verify)
+                    shots = capture_clean(
+                        adb=adb,
+                        out_path=Path(out_path),
+                        mode=crop_mode,
+                        check_privacy=True,
+                        known_nodes=known_nodes if known_nodes else None,
+                        foreground_pkg=send_res.package,
+                        raw_out_path=Path(raw_out_path) if raw_out_path else None,
+                        scroll_pages=scroll_pages,
+                        scroll_to_top=scroll_to_top,
+                        max_top_swipes=max_top_swipes,
+                        wake=wake,
+                        dismiss_keyboard=(getattr(send_res, "keyboard_hidden", None) is not True),
+                        sleep_fn=sleep_fn,
+                    )
+                    pull_future.result()
+                rec_succeeded = True
+            else:
+                shots = capture_clean(
+                    adb=adb,
+                    out_path=Path(out_path),
+                    mode=crop_mode,
+                    check_privacy=True,
+                    known_nodes=known_nodes if known_nodes else None,
+                    foreground_pkg=send_res.package,
+                    raw_out_path=Path(raw_out_path) if raw_out_path else None,
+                    scroll_pages=scroll_pages,
+                    scroll_to_top=scroll_to_top,
+                    max_top_swipes=max_top_swipes,
+                    wake=wake,
+                    dismiss_keyboard=(getattr(send_res, "keyboard_hidden", None) is not True),
+                    sleep_fn=sleep_fn,
+                )
         except PrivacyBlockedError as exc:
             return ChatResult(
                 ok=False,
@@ -1245,7 +1332,7 @@ def auto_chat(
                 polls=comp_res.polls,
                 message=exc.blocker.message,
                 blocker=exc.blocker,
-                ui_digest=build_ui_digest(comp_res.last_nodes),
+                ui_digest=build_ui_digest(known_nodes),
             )
         except AdbError as exc:
             if exc.code in (
@@ -1266,7 +1353,7 @@ def auto_chat(
                     polls=comp_res.polls,
                     reply_preview=comp_res.reply_preview,
                     message=exc.message,
-                    ui_digest=build_ui_digest(comp_res.last_nodes),
+                    ui_digest=build_ui_digest(known_nodes),
                 )
             raise
 
@@ -1283,7 +1370,17 @@ def auto_chat(
             completion_signal=comp_res.completion_signal,
             reply_preview=comp_res.reply_preview,
             screenshots=tuple(shots),
+            video_path=str(video_out) if video_out is not None else None,
         )
     finally:
+        if recorder is not None and not rec_succeeded:
+            if pull_future is not None:
+                try:
+                    pull_future.result()
+                except Exception:
+                    logging.exception("Background screenrecord pull failed during cleanup")
+            if video_out is not None:
+                video_out.unlink(missing_ok=True)
+            recorder.cleanup(suppress_errors=True)
         if not ime_restored and not getattr(adb, "in_adb_ime_session", False):
             adb.restore_default_ime()

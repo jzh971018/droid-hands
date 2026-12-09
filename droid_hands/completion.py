@@ -6,8 +6,15 @@ from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
-from .adb import AdbClient, AdbError, DeviceStateSnapshot, preflight_device_state
-from .agent_client import AgentError, DroidAgentClient
+from .adb import (
+    AdbClient,
+    AdbError,
+    DeviceStateSnapshot,
+    dump_ui_nodes as _dump_nodes,
+    get_active_agent as _get_active_agent,
+    preflight_device_state,
+)
+from .agent_client import AgentError
 from .apps import AppProfile
 from .xml_ui import (
     NON_CHAT_SYSTEM_PACKAGES,
@@ -16,7 +23,6 @@ from .xml_ui import (
     build_ui_digest,
     detect_safety_or_blocker,
     is_ime_package,
-    parse_ui_nodes,
 )
 
 
@@ -756,22 +762,6 @@ def _inspect_nodes_package_drift(
     if len(app_pkgs) > 1:
         return app_pkgs[1], app_pkgs[0]
     return None, app_pkgs[0]
-
-
-def _dump_nodes(adb: AdbClient) -> List[UiNode]:
-    dump_nodes_fn = getattr(adb, "dump_ui_nodes", None)
-    if callable(dump_nodes_fn):
-        return list(dump_nodes_fn())
-    return parse_ui_nodes(adb.dump_ui_xml())
-
-
-def _get_active_agent(adb: AdbClient) -> Optional[DroidAgentClient]:
-    ensure_fn = getattr(adb, "ensure_agent", None)
-    if callable(ensure_fn):
-        agent = ensure_fn()
-        if agent is not None:
-            return agent
-    return getattr(adb, "active_agent", None)
 
 
 def wait_for_completion(

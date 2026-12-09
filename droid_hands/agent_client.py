@@ -18,10 +18,9 @@ import os
 import socket
 import subprocess
 import threading
-import time
 import zlib
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from PIL import Image
 
@@ -363,20 +362,6 @@ class DroidAgentClient:
         hdr, _ = self.rpc(req, timeout=10.0, retry_reconnect=False)
         nodes = parse_agent_nodes(hdr.get("nodes")) if include_tree else []
         return bool(hdr.get("ok")), str(hdr.get("landed_text") or ""), nodes, hdr
-
-    def paste_text(
-        self,
-        text: str,
-        *,
-        bounds: Optional[Tuple[int, int, int, int]] = None,
-        include_tree: bool = True,
-    ) -> Tuple[bool, List[UiNode], Dict[str, Any]]:
-        req: Dict[str, Any] = {"cmd": "paste_text", "text": text, "include_tree": include_tree}
-        if bounds is not None:
-            req["bounds"] = [int(bounds[0]), int(bounds[1]), int(bounds[2]), int(bounds[3])]
-        hdr, _ = self.rpc(req, timeout=10.0, retry_reconnect=False)
-        nodes = parse_agent_nodes(hdr.get("nodes")) if include_tree else []
-        return bool(hdr.get("ok")), nodes, hdr
 
     def tap(self, x: int, y: int) -> None:
         hdr, _ = self.rpc({"cmd": "tap", "x": int(x), "y": int(y)}, timeout=8.0, retry_reconnect=False)

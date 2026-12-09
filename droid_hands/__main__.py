@@ -10,6 +10,7 @@ from .adb import AdbClient, AdbError, find_adb_binary, preflight_device_state, r
 from .apps import PROFILES_BY_NAME, resolve_profile
 from .chat import auto_chat, inspection_fields, perform_agent_action, send_prompt
 from .completion import CompletionConfig, wait_for_completion
+from .screenrecord import DEFAULT_RECORD_BIT_RATE, VALID_RECORD_BACKENDS, record_screen
 from .screenshot import VALID_CROP_MODES, PrivacyBlockedError, capture_clean, crop_clean_file
 from .xml_ui import detect_safety_or_blocker, parse_ui_nodes
 
@@ -51,7 +52,7 @@ def _add_common_device_args(p: argparse.ArgumentParser) -> None:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="droid-hands",
-        description="Token-saving Android chat + completion detection + pure screenshot toolkit.",
+        description="Token-saving Android chat + completion detection + pure screenshot + clean screen recording toolkit.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -128,7 +129,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_wait.add_argument("--wake", action="store_true", help="Wake asleep screen and swipe up before polling.")
 
     # 6. chat
-    p_chat = sub.add_parser("chat", help="Full pipeline: XML-verified input & Send -> SogouIME restore -> completion wait -> pure screenshot.")
+    p_chat = sub.add_parser("chat", help="Full pipeline: XML-verified input & Send -> SogouIME restore -> completion wait -> pure screenshot (+ optional MP4 screen recording).")
     _add_common_device_args(p_chat)
     g_chat = p_chat.add_mutually_exclusive_group(required=True)
     g_chat.add_argument("--prompt", help="UTF-8 prompt text.")
@@ -146,6 +147,28 @@ def build_parser() -> argparse.ArgumentParser:
     p_chat.add_argument("--scroll-pages", type=int, default=1, help="Number of downward pages to capture after completion.")
     p_chat.add_argument("--raw-out", default=None, help="Optional raw 1080x2340 PNG output path.")
     p_chat.add_argument("--diag-out", default=None, help="Optional diagnostic clean screenshot path on failure/timeout.")
+    p_chat.add_argument("--record-out", default=None, help="Optional clean MP4 screen recording path (starts after IME restore, before tapping Send).")
+    p_chat.add_argument("--record-seconds", type=int, default=120, help="Max recording duration in seconds (default: 120).")
+    p_chat.add_argument("--record-bit-rate", type=int, default=DEFAULT_RECORD_BIT_RATE, help="Video bit rate in bps (default: 5000000).")
+    p_chat.add_argument("--record-tail-seconds", type=float, default=1.5, help="Trailing hold seconds before stopping recording (default: 1.5).")
+    p_chat.add_argument("--no-record-scroll", action="store_true", help="Disable automatic smooth showcase scroll to the bottom of long answers while recording.")
+    p_chat.add_argument("--record-backend", default="auto", choices=sorted(VALID_RECORD_BACKENDS), help="Recording backend: auto (scrcpy with screenrecord fallback), scrcpy, or screenrecord.")
+    p_chat.add_argument("--scrcpy-bin", default="", help="Optional explicit path to host scrcpy binary.")
+    p_chat.add_argument("--no-verify-video", action="store_true", help="Skip ffprobe duration/stream verification (still checks MP4 ftyp header).")
+
+    # 7. record
+    p_rec = sub.add_parser("record", help="Capture a standalone clean MP4 screen recording (fixed duration or smooth scroll-to-bottom).")
+    _add_common_device_args(p_rec)
+    p_rec.add_argument("--out", required=True, help="Output MP4 path.")
+    p_rec.add_argument("--seconds", type=int, default=15, help="Recording duration in seconds (or max duration when --scroll-to-bottom is set; default: 15).")
+    p_rec.add_argument("--bit-rate", type=int, default=DEFAULT_RECORD_BIT_RATE, help="Video bit rate in bps (default: 5000000).")
+    p_rec.add_argument("--backend", default="auto", choices=sorted(VALID_RECORD_BACKENDS), help="Recording backend: auto (scrcpy with screenrecord fallback), scrcpy, or screenrecord.")
+    p_rec.add_argument("--scrcpy-bin", default="", help="Optional explicit path to host scrcpy binary.")
+    p_rec.add_argument("--no-verify-video", action="store_true", help="Skip ffprobe verification (still checks MP4 ftyp header).")
+    p_rec.add_argument("--scroll-to-bottom", action="store_true", help="Smoothly scroll a long answer to its bottom toolbar during recording, then stop.")
+    p_rec.add_argument("--tail-seconds", type=float, default=0.8, help="Trailing hold seconds after scrolling finishes (default: 0.8).")
+    p_rec.add_argument("--app", default="auto", choices=["auto", *PROFILES_BY_NAME.keys()], help="Target app profile for --scroll-to-bottom bottom-toolbar detection.")
+    p_rec.add_argument("--wake", action="store_true", help="Wake asleep screen and swipe up before recording.")
 
     return parser
 
@@ -344,8 +367,32 @@ def main(argv: Optional[List[str]] = None) -> int:
                 max_top_swipes=args.max_top_swipes,
                 raw_out_path=Path(args.raw_out) if args.raw_out else None,
                 diag_out_path=Path(args.diag_out) if args.diag_out else None,
+                record_out_path=Path(args.record_out) if args.record_out else None,
+                record_seconds=args.record_seconds,
+                record_bit_rate=args.record_bit_rate,
+                record_tail_seconds=args.record_tail_seconds,
+                record_scroll_to_bottom=not args.no_record_scroll,
+                record_backend=args.record_backend,
+                scrcpy_bin=args.scrcpy_bin,
+                verify_video=not args.no_verify_video,
             )
             return _emit_json(res.to_dict(), exit_code=_exit_code_for_status(res.ok, res.status))
+
+        if args.command == "record":
+            payload = record_screen(
+                adb=adb,
+                out_path=Path(args.out),
+                seconds=args.seconds,
+                bit_rate=args.bit_rate,
+                backend=args.backend,
+                scrcpy_bin=args.scrcpy_bin,
+                verify_video=not args.no_verify_video,
+                scroll_to_bottom=args.scroll_to_bottom,
+                app=args.app,
+                wake=args.wake,
+                tail_seconds=args.tail_seconds,
+            )
+            return _emit_json(payload, exit_code=0)
 
         return _emit_json({"ok": False, "status": "error", "reason": "UNKNOWN_COMMAND"}, exit_code=1)
 

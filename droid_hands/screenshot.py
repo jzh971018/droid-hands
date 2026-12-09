@@ -9,9 +9,15 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 from PIL import Image, ImageChops, ImageStat
 
-from .adb import AdbClient, AdbError, preflight_device_state
-from .agent_client import AgentError, DroidAgentClient
-from .xml_ui import BlockerInfo, UiNode, detect_safety_or_blocker, parse_ui_nodes
+from .adb import (
+    AdbClient,
+    AdbError,
+    dump_ui_nodes as _dump_nodes,
+    get_active_agent as _get_active_agent,
+    preflight_device_state,
+)
+from .agent_client import AgentError
+from .xml_ui import BlockerInfo, UiNode, detect_safety_or_blocker
 
 STANDARD_WIDTH = 1080
 STANDARD_HEIGHT = 2340
@@ -307,22 +313,6 @@ def _write_capture_files(
             raw_payload.save(target_raw, format="PNG", compress_level=PNG_COMPRESS_LEVEL)
         else:
             target_raw.write_bytes(raw_payload)
-
-
-def _dump_nodes(adb: AdbClient) -> List[UiNode]:
-    dump_nodes_fn = getattr(adb, "dump_ui_nodes", None)
-    if callable(dump_nodes_fn):
-        return list(dump_nodes_fn())
-    return parse_ui_nodes(adb.dump_ui_xml())
-
-
-def _get_active_agent(adb: AdbClient) -> Optional[DroidAgentClient]:
-    ensure_fn = getattr(adb, "ensure_agent", None)
-    if callable(ensure_fn):
-        agent = ensure_fn()
-        if agent is not None:
-            return agent
-    return getattr(adb, "active_agent", None)
 
 
 def _top_content_signature(nodes: Sequence[UiNode]) -> Tuple[Tuple[str, int], ...]:

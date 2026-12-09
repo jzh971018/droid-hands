@@ -84,8 +84,6 @@ public final class DroidUiAgent {
     private Method isInteractiveMethod;
     private Object windowService;
     private Method isKeyguardLockedMethod;
-    private Object clipboardService;
-    private Method setPrimaryClipMethod;
     private Object inputManager;
     private Method inputInjectMethod;
 
@@ -212,18 +210,6 @@ public final class DroidUiAgent {
                 isKeyguardLockedMethod = windowService.getClass().getMethod("isKeyguardLocked");
             }
 
-            IBinder clipBinder = (IBinder) getService.invoke(null, "clipboard");
-            if (clipBinder != null) {
-                Class<?> stub = Class.forName("android.content.IClipboard$Stub");
-                clipboardService = stub.getDeclaredMethod("asInterface", IBinder.class).invoke(null, clipBinder);
-                for (Method m : clipboardService.getClass().getMethods()) {
-                    if ("setPrimaryClip".equals(m.getName())) {
-                        setPrimaryClipMethod = m;
-                        break;
-                    }
-                }
-            }
-
             // Direct InputManager.injectInputEvent(InputEvent, int mode) avoids UiAutomation's 10s waitForAnimations stall.
             try {
                 Class<?> imCls = Class.forName("android.hardware.input.InputManager");
@@ -335,9 +321,6 @@ public final class DroidUiAgent {
                             break;
                         case "set_text":
                             resp = handleSetText(req);
-                            break;
-                        case "paste_text":
-                            resp = handlePasteText(req);
                             break;
                         case "tap":
                             resp = handleTap(req);
@@ -769,48 +752,6 @@ public final class DroidUiAgent {
             }
             root.recycle();
         }
-        if (includeTree) {
-            r.put("nodes", collectNodes(false));
-        }
-        return r;
-    }
-
-    private JSONObject handlePasteText(JSONObject req) throws Exception {
-        String text = req.optString("text", "");
-        int[] targetBounds = parseBoundsArg(req);
-        boolean includeTree = req.optBoolean("include_tree", false);
-
-        JSONObject r = new JSONObject();
-        if (clipboardService == null || setPrimaryClipMethod == null) {
-            r.put("ok", false);
-            r.put("error", "CLIPBOARD_UNAVAILABLE");
-            return r;
-        }
-        android.content.ClipData clip = android.content.ClipData.newPlainText("droid_hands", text);
-        Class<?>[] pTypes = setPrimaryClipMethod.getParameterTypes();
-        Object[] args = new Object[pTypes.length];
-        args[0] = clip;
-        for (int i = 1; i < pTypes.length; i++) {
-            Class<?> pt = pTypes[i];
-            if (pt == String.class) {
-                args[i] = (i == 1) ? "com.android.shell" : null;
-            } else if (pt == int.class) {
-                args[i] = 0;
-            } else {
-                args[i] = null;
-            }
-        }
-        setPrimaryClipMethod.invoke(clipboardService, args);
-
-        if (targetBounds != null) {
-            int cx = (targetBounds[0] + targetBounds[2]) / 2;
-            int cy = (targetBounds[1] + targetBounds[3]) / 2;
-            injectTapInternal(cx, cy);
-            Thread.sleep(100);
-        }
-        injectKeyInternal(KeyEvent.KEYCODE_PASTE);
-        Thread.sleep(100);
-        r.put("ok", true);
         if (includeTree) {
             r.put("nodes", collectNodes(false));
         }

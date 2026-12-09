@@ -1779,3 +1779,21 @@ class AdbClient:
                 f"screencap PNG stream appears truncated (missing IEND trailer, {len(data)} bytes).",
             )
         return bytes(data)
+
+
+def dump_ui_nodes(adb: AdbClient) -> List[UiNode]:
+    """Canonical helper preferring `adb.dump_ui_nodes()` while remaining compatible with duck-typed mocks."""
+    dump_nodes_fn = getattr(adb, "dump_ui_nodes", None)
+    if callable(dump_nodes_fn):
+        return list(dump_nodes_fn())
+    return parse_ui_nodes(adb.dump_ui_xml())
+
+
+def get_active_agent(adb: AdbClient) -> Optional[DroidAgentClient]:
+    """Return the connected on-device agent (lazily starting it if enabled), or None."""
+    ensure_fn = getattr(adb, "ensure_agent", None)
+    if callable(ensure_fn):
+        agent = ensure_fn()
+        if agent is not None:
+            return agent
+    return getattr(adb, "active_agent", None)
