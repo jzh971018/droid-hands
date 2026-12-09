@@ -160,6 +160,23 @@ QUEUE_TRIGGERS: Tuple[str, ...] = (
     "操作太频繁",
 )
 
+QUOTA_MEMBERSHIP_TRIGGERS: Tuple[str, ...] = (
+    "今日生图次数已用完",
+    "今日免费额度已用完",
+    "免费生图额度已用完",
+    "免费次数已用完",
+    "生图次数已达上限",
+    "生图额度不足",
+    "剩余积分不足",
+    "积分不足",
+    "开通创作会员",
+    "升级创作会员",
+    "开通会员解锁",
+    "立即开通会员",
+    "购买积分",
+    "充值积分",
+)
+
 NETWORK_ERROR_TRIGGERS: Tuple[str, ...] = (
     "网络连接失败",
     "网络异常，请稍后重试",
@@ -183,6 +200,7 @@ class UiNode:
     password: bool = False
     selected: bool = False
     checked: bool = False
+    showing_hint: bool = False
 
     @property
     def short_cls(self) -> str:
@@ -514,6 +532,19 @@ def detect_safety_or_blocker(
                         hint=hint,
                     )
 
+    # 4b. Creative quota / membership upsell wall (e.g. free daily image quota exhausted)
+    for n in visible:
+        for s in _iter_compact_ui_strings(n, max_len=90):
+            for trig in QUOTA_MEMBERSHIP_TRIGGERS:
+                if trig in s:
+                    return BlockerInfo(
+                        status="needs_agent",
+                        reason="QUOTA_OR_MEMBERSHIP_REQUIRED",
+                        message=f"Quota or membership prompt detected ({trig!r}); user action/recharge required.",
+                        matched_text=s[:80],
+                        hint="Pause task and ask the user to top up credits/membership, then resume.",
+                    )
+
     # 5. System runtime permission dialog -> hand off to Agent
     perm_hits = pkgs & PERMISSION_PACKAGES
     if perm_hits:
@@ -654,7 +685,8 @@ def find_input_target(
         n
         for n in visible
         if (
-            _normalize_placeholder(n.text) in placeholder_norm_set
+            getattr(n, "showing_hint", False)
+            or _normalize_placeholder(n.text) in placeholder_norm_set
             or (len(n.text) <= 26 and bool(_SAFE_PLACEHOLDER_RE.match(n.text.strip())))
         )
         and n.desc not in profile.forbidden_input_descs
@@ -703,6 +735,8 @@ def inspect_input_emptiness(node: UiNode, profile: AppProfile) -> Tuple[bool, st
     """
     txt = (node.text or "").strip()
     if not txt:
+        return True, ""
+    if getattr(node, "showing_hint", False):
         return True, ""
     norm_txt = _normalize_placeholder(txt)
     placeholder_norm_set = {_normalize_placeholder(p) for p in profile.input_placeholders if p}

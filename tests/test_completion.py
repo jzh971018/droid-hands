@@ -596,6 +596,53 @@ class TestCompletion(unittest.TestCase):
         self.assertFalse(res.ok)
         self.assertEqual((res.status, res.reason, res.observed_package), ("needs_agent", "WRONG_FOREGROUND_APP", "com.tencent.mm"))
 
+    def test_deepseek_ghost_stop_ignored_when_done_and_idle_voice_visible(self) -> None:
+        from droid_hands.completion import _analyze_turn_state
+
+        streaming_xml = _wrap_xml(
+            '<node class="android.widget.TextView" package="com.deepseek.chat" text="提问" bounds="[231,311][996,449]" />',
+            '<node class="android.widget.TextView" package="com.deepseek.chat" text="正在输出部分正文" bounds="[63,637][1022,780]" />',
+            '<node class="android.view.View" package="com.deepseek.chat" content-desc="切换至语音" bounds="[819,2145][886,2213]" />',
+            '<node class="android.view.View" package="com.deepseek.chat" content-desc="停止" clickable="false" enabled="true" bounds="[949,2159][991,2201]" />',
+        )
+        _, _, busy_stream, *_ = _analyze_turn_state(
+            parse_ui_nodes(streaming_xml), DEEPSEEK_PROFILE, prompt="提问", expected_pkg="com.deepseek.chat"
+        )
+        self.assertTrue(busy_stream)
+
+        finished_xml = _wrap_xml(
+            '<node class="android.widget.TextView" package="com.deepseek.chat" text="提问" bounds="[231,311][996,449]" />',
+            '<node class="android.widget.TextView" package="com.deepseek.chat" text="已思考（用时 1 秒）" bounds="[63,539][462,608]" />',
+            '<node class="android.widget.TextView" package="com.deepseek.chat" text="完整回答正文内容。" bounds="[63,637][1022,930]" />',
+            '<node class="android.view.View" package="com.deepseek.chat" content-desc="重新生成" clickable="false" bounds="[964,980][1017,1033]" />',
+            '<node class="android.view.View" package="com.deepseek.chat" content-desc="切换至语音" bounds="[819,2145][886,2213]" />',
+            '<node class="android.view.View" package="com.deepseek.chat" content-desc="停止" clickable="false" enabled="true" bounds="[949,2159][991,2201]" />',
+        )
+        _, novel, busy_done, _, has_done, done_hit, has_reply = _analyze_turn_state(
+            parse_ui_nodes(finished_xml), DEEPSEEK_PROFILE, prompt="提问", expected_pkg="com.deepseek.chat"
+        )
+        self.assertFalse(busy_done)
+        self.assertTrue(has_done)
+        self.assertEqual(done_hit, "desc=重新生成")
+        self.assertTrue(has_reply)
+        self.assertIn("完整回答正文内容。", novel)
+
+    def test_qwen_blank_home_with_promo_badge_still_has_no_conversation(self) -> None:
+        from droid_hands.chat import summarize_chat_readiness
+
+        home_xml = _wrap_xml(
+            '<node class="android.widget.TextView" package="com.aliyun.tongyi" text="嗨，我是千问，写文档、理思路、做规划，或者是找点创作灵感，交给我就没错。现在我们从哪里开始？" bounds="[33,481][1047,697]" />',
+            '<node class="android.widget.FrameLayout" package="com.aliyun.tongyi" content-desc="播放朗读" clickable="true" bounds="[50,758][138,846]" />',
+            '<node class="android.widget.FrameLayout" package="com.aliyun.tongyi" content-desc="分享回答" clickable="true" bounds="[149,758][237,846]" />',
+            '<node class="android.widget.FrameLayout" package="com.aliyun.tongyi" content-desc="复制回答" clickable="true" bounds="[248,758][336,846]" />',
+            '<node class="android.widget.TextView" package="com.aliyun.tongyi" text="AI生视频" bounds="[687,1866][825,1908]" />',
+            '<node class="android.widget.TextView" package="com.aliyun.tongyi" text="未知活动首免" bounds="[836,1867][1063,1908]" />',
+            '<node class="android.widget.EditText" package="com.aliyun.tongyi" text="发消息..." clickable="true" bounds="[33,1970][1036,2097]" />',
+        )
+        readiness = summarize_chat_readiness(parse_ui_nodes(home_xml), QWEN_PROFILE)
+        self.assertTrue(readiness["ready_to_send"])
+        self.assertFalse(readiness["has_conversation"])
+
 
 if __name__ == "__main__":
     unittest.main()

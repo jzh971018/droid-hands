@@ -1,0 +1,193 @@
+from __future__ import annotations
+
+import unittest
+
+from droid_hands.__main__ import build_parser
+from droid_hands.adb import DeviceStateSnapshot
+from droid_hands.apps import QWEN_PROFILE
+from droid_hands.completion import find_media_image_nodes, wait_for_media_completion
+from droid_hands.xml_ui import UiNode
+
+
+def _qnode(
+    cls="android.widget.TextView",
+    text="",
+    desc="",
+    bounds=(80, 400, 900, 500),
+    clickable=False,
+    enabled=True,
+):
+    return UiNode(
+        cls=cls,
+        package="com.aliyun.tongyi",
+        resource_id="",
+        text=text,
+        desc=desc,
+        bounds=bounds,
+        clickable=clickable,
+        enabled=enabled,
+    )
+
+
+class FakeMediaAdb:
+    def __init__(self, xml_sequence):
+        self.serial = "192.0.2.20:5555"
+        self.active_agent = None
+        self.nodes_seq = list(xml_sequence)
+        self.state = DeviceStateSnapshot(
+            wakefulness="Awake",
+            locked=False,
+            notification_shade_open=False,
+            foreground_package="com.aliyun.tongyi",
+            foreground_activity=".MainActivity",
+            current_ime="com.sohu.inputmethod.sogou.xiaomi/.SogouIME",
+        )
+
+    def ensure_agent(self):
+        return None
+
+    def get_device_state(self, include_ime: bool = False):
+        return self.state
+
+    def dump_ui_nodes(self):
+        if len(self.nodes_seq) > 1:
+            return self.nodes_seq.pop(0)
+        return self.nodes_seq[0]
+
+
+class FakeClock:
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def __call__(self) -> float:
+        return self.now
+
+    def sleep(self, sec: float) -> None:
+        self.now += max(0.0, float(sec))
+
+
+class MediaCompletionTests(unittest.TestCase):
+    def test_turn2_busy_to_idle_completes_without_done_count_increase(self) -> None:
+        # Turn 1's toolbar scrolled out, so Turn 2 has done_now == 1 <= baseline_done_count (3).
+        clock = FakeClock()
+        baseline_nodes = [
+            _qnode(cls="android.widget.ImageView", bounds=(72, 230, 770, 1160), clickable=True),
+            _qnode(text="变高清", bounds=(210, 1080, 320, 1130)),
+            _qnode(desc="重新生成回答", bounds=(320, 1220, 400, 1300)),
+        ]
+        busy_nodes = [
+            _qnode(text="正在绘制中，请稍候", bounds=(80, 600, 420, 660)),
+            _qnode(desc="停止生成", bounds=(920, 2060, 1020, 2180), clickable=True),
+        ]
+        turn2_ready_nodes = [
+            _qnode(text="没问题，已换成纯白背景：", bounds=(80, 400, 780, 470)),
+            _qnode(cls="android.widget.ImageView", bounds=(72, 820, 1008, 1780), clickable=True),
+            _qnode(text="变高清", bounds=(210, 1700, 320, 1760)),
+            _qnode(desc="重新生成回答", bounds=(320, 1820, 400, 1900)),
+        ]
+        adb = FakeMediaAdb([busy_nodes, turn2_ready_nodes, turn2_ready_nodes])
+        res = wait_for_media_completion(
+            adb,  # type: ignore[arg-type]
+            QWEN_PROFILE,
+            prompt="把背景换成纯白",
+            baseline_nodes=baseline_nodes,
+            baseline_done_count=3,
+            timeout=120.0,
+            initial_sleep=4.0,
+            poll_interval=2.5,
+            render_settle_sec=2.0,
+            sleep_fn=clock.sleep,
+            clock_fn=clock,
+        )
+        self.assertTrue(res.ok, res.message)
+        self.assertEqual(res.completion_signal, "busy_to_idle+media")
+        self.assertLess(res.elapsed_sec, 15.0)
+        media_hits = find_media_image_nodes(res.last_nodes, expected_pkg=QWEN_PROFILE.package)
+        self.assertEqual(media_hits[0].bounds, (72, 820, 1008, 1780))
+
+    def test_fast_turn2_completes_via_media_appeared(self) -> None:
+        clock = FakeClock()
+        baseline_nodes = [
+            _qnode(cls="android.widget.ImageView", bounds=(72, 230, 770, 1160), clickable=True),
+        ]
+        ready_nodes = [
+            _qnode(text="已完成方案 B 配色替换：", bounds=(80, 380, 720, 450)),
+            _qnode(cls="android.widget.ImageView", bounds=(72, 540, 820, 1480), clickable=True),
+            _qnode(text="变高清", bounds=(210, 1400, 320, 1460)),
+            _qnode(desc="重新生成回答", bounds=(320, 1540, 400, 1620)),
+        ]
+        adb = FakeMediaAdb([ready_nodes, ready_nodes, ready_nodes])
+        res = wait_for_media_completion(
+            adb,  # type: ignore[arg-type]
+            QWEN_PROFILE,
+            baseline_nodes=baseline_nodes,
+            baseline_done_count=4,
+            timeout=60.0,
+            initial_sleep=3.0,
+            poll_interval=2.0,
+            render_settle_sec=1.0,
+            sleep_fn=clock.sleep,
+            clock_fn=clock,
+        )
+        self.assertTrue(res.ok)
+        self.assertEqual(res.completion_signal, "media_appeared")
+
+    def test_never_completes_while_generating(self) -> None:
+        clock = FakeClock()
+        busy_forever = [
+            _qnode(text="图片生成中", bounds=(80, 500, 320, 560)),
+            _qnode(cls="android.widget.ImageView", bounds=(72, 600, 800, 1400), clickable=True),
+            _qnode(desc="停止", bounds=(920, 2060, 1020, 2180), clickable=True),
+        ]
+        adb = FakeMediaAdb([busy_forever])
+        res = wait_for_media_completion(
+            adb,  # type: ignore[arg-type]
+            QWEN_PROFILE,
+            timeout=10.0,
+            initial_sleep=2.0,
+            poll_interval=2.5,
+            sleep_fn=clock.sleep,
+            clock_fn=clock,
+        )
+        self.assertFalse(res.ok)
+        self.assertEqual(res.status, "timeout")
+        self.assertEqual(res.reason, "STILL_GENERATING")
+
+    def test_finished_image_with_intro_phrase_ma_shang_cheng_xian_completes(self) -> None:
+        clock = FakeClock()
+        baseline_nodes = [
+            _qnode(cls="android.widget.EditText", text="", bounds=(33, 2000, 1036, 2120)),
+        ]
+        finished_qwen_nodes = [
+            _qnode(text="好嘞！这就为您制作一张纯天空蓝色背景的3D黏土柴犬书签卡片，马上呈现！", bounds=(33, 272, 1047, 416)),
+            _qnode(cls="android.widget.ImageView", bounds=(72, 471, 774, 1407), clickable=True),
+            _qnode(text="变高清", bounds=(261, 1332, 360, 1371)),
+            _qnode(desc="重新生成回答", bounds=(347, 1811, 435, 1899), clickable=True),
+        ]
+        adb = FakeMediaAdb([finished_qwen_nodes, finished_qwen_nodes, finished_qwen_nodes])
+        res = wait_for_media_completion(
+            adb,  # type: ignore[arg-type]
+            QWEN_PROFILE,
+            prompt="帮我画一只可爱的3D黏土盲盒柴犬书签卡片",
+            baseline_nodes=baseline_nodes,
+            baseline_done_count=0,
+            timeout=30.0,
+            initial_sleep=2.0,
+            poll_interval=2.0,
+            render_settle_sec=0.5,
+            sleep_fn=clock.sleep,
+            clock_fn=clock,
+        )
+        self.assertTrue(res.ok, res.message)
+        self.assertEqual(res.completion_signal, "done_marker+media")
+
+    def test_wait_cli_media_flag(self) -> None:
+        parser = build_parser()
+        args = parser.parse_args(["wait", "--app", "qwen", "--media", "--timeout", "90"])
+        self.assertEqual(args.command, "wait")
+        self.assertTrue(args.media)
+        self.assertEqual(args.timeout, 90.0)
+
+
+if __name__ == "__main__":
+    unittest.main()

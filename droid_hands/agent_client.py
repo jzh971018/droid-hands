@@ -15,9 +15,11 @@ import hashlib
 import io
 import json
 import os
+import re
 import socket
 import subprocess
 import threading
+import time
 import zlib
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -87,6 +89,7 @@ def parse_agent_nodes(raw_nodes: Any) -> List[UiNode]:
                 password=bool(flags & 16),
                 selected=bool(flags & 32),
                 checked=bool(flags & 64),
+                showing_hint=bool(flags & 256),
             )
         )
     return out
@@ -115,6 +118,8 @@ class DroidAgentClient:
         socket_name: Optional[str] = None,
         connect_timeout: float = 8.0,
         rpc_timeout: float = 20.0,
+        keep_alive: Optional[bool] = None,
+        idle_timeout_ms: int = 1_800_000,
     ) -> None:
         self.adb_bin = adb_bin
         self.serial = serial
@@ -123,6 +128,12 @@ class DroidAgentClient:
         self.socket_name = socket_name or f"droid_ui_agent_{digest}"
         self.connect_timeout = connect_timeout
         self.rpc_timeout = rpc_timeout
+        if keep_alive is None:
+            env_ka = os.environ.get("DROID_HANDS_AGENT_KEEPALIVE", "1").strip().lower()
+            self.keep_alive = env_ka not in ("0", "false", "no", "off")
+        else:
+            self.keep_alive = bool(keep_alive)
+        self.idle_timeout_ms = max(0, int(idle_timeout_ms))
 
         self._rpc_lock = threading.Lock()
         self._proc: Optional[subprocess.Popen] = None
@@ -131,6 +142,8 @@ class DroidAgentClient:
         self._reader: Any = None
         self._closed = False
         self._connected = False
+        self._attached_persistent = False
+        self._dex_sha = ""
         self.sdk_int: int = 0
 
     @property
@@ -141,24 +154,88 @@ class DroidAgentClient:
         cmd = [self.adb_bin, "-s", self.serial, *args]
         return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=check)
 
-    def _ensure_dex_pushed(self) -> None:
+    def _local_dex_sha(self) -> str:
+        if self._dex_sha:
+            return self._dex_sha
         if self.dex_path is None or not self.dex_path.is_file():
             raise AgentError("DEX_MISSING", "Prebuilt droid-ui-agent.dex not found.")
-        local_sha = hashlib.sha256(self.dex_path.read_bytes()).hexdigest()
+        self._dex_sha = hashlib.sha256(self.dex_path.read_bytes()).hexdigest()
+        return self._dex_sha
+
+    def _find_existing_forward_port(self) -> Optional[int]:
+        fwd_list = self._adb("forward", "--list", timeout=5.0, check=False)
+        if fwd_list.returncode != 0:
+            return None
+        target_remote = f"localabstract:{self.socket_name}"
+        for line in (fwd_list.stdout or "").splitlines():
+            parts = line.strip().split()
+            if len(parts) >= 3 and parts[0] == self.serial and parts[2] == target_remote:
+                m = re.fullmatch(r"tcp:(\d+)", parts[1])
+                if m:
+                    return int(m.group(1))
+        return None
+
+    def _remove_forward_port(self, port: int) -> None:
+        try:
+            self._adb("forward", "--remove", f"tcp:{port}", timeout=5.0, check=False)
+        except Exception:
+            pass
+
+    def _try_attach_existing_locked(self, local_sha: str) -> bool:
+        existing_port = self._find_existing_forward_port()
+        created_forward = False
+        port = existing_port
+        if port is None:
+            fwd = self._adb("forward", "tcp:0", f"localabstract:{self.socket_name}", timeout=5.0, check=False)
+            if fwd.returncode != 0 or not (fwd.stdout or "").strip().isdigit():
+                return False
+            port = int(fwd.stdout.strip())
+            created_forward = True
+        self._forward_port = port
+        try:
+            sock = socket.create_connection(("127.0.0.1", port), timeout=1.5)
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            sock.settimeout(2.0)
+            self._sock = sock
+            self._reader = sock.makefile("rb")
+            ping = self._rpc_locked({"cmd": "ping"}, timeout=2.0)[0]
+            remote_sha = str(ping.get("dex_sha") or "")
+            if ping.get("ok") and (not local_sha or remote_sha == local_sha):
+                self.sdk_int = int(ping.get("sdk") or 0)
+                self._connected = True
+                self._attached_persistent = True
+                self._sock.settimeout(self.rpc_timeout)
+                return True
+            if ping.get("ok"):
+                try:
+                    self._rpc_locked({"cmd": "shutdown"}, timeout=1.5)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        self._close_socket_locked()
+        self._connected = False
+        self._attached_persistent = False
+        self._remove_forward_port(port)
+        self._forward_port = None
+        return False
+
+    def _ensure_dex_pushed(self, local_sha: Optional[str] = None) -> None:
+        sha = local_sha or self._local_dex_sha()
         chk = self._adb(
             "shell",
             f"test -f {REMOTE_DEX_PATH} && cat {REMOTE_SHA_PATH} 2>/dev/null || true",
             timeout=10.0,
             check=False,
         )
-        if chk.stdout.strip() == local_sha:
+        if chk.stdout.strip() == sha:
             return
         push = self._adb("push", str(self.dex_path), REMOTE_DEX_PATH, timeout=20.0, check=False)
         if push.returncode != 0:
             raise AgentError("DEX_PUSH_FAILED", f"Could not push agent dex: {(push.stderr or push.stdout).strip()}")
         self._adb(
             "shell",
-            f"chmod 644 {REMOTE_DEX_PATH} && printf '%s' {local_sha} > {REMOTE_SHA_PATH}",
+            f"chmod 644 {REMOTE_DEX_PATH} && printf '%s' {sha} > {REMOTE_SHA_PATH}",
             timeout=10.0,
             check=False,
         )
@@ -168,17 +245,42 @@ class DroidAgentClient:
             if self._connected and self._sock is not None:
                 return
             self._closed = False
-            self._ensure_dex_pushed()
+            local_sha = self._local_dex_sha()
+            if self.keep_alive and self._try_attach_existing_locked(local_sha):
+                return
+
+            self._ensure_dex_pushed(local_sha)
 
             # Clean up any orphaned agent holding the same abstract socket.
             self._adb("shell", f"pkill -f 'DroidUiAgent {self.socket_name}' || true", timeout=8.0, check=False)
+
+            if self.keep_alive:
+                remote_log = f"/data/local/tmp/{self.socket_name}.log"
+                launch_shell = (
+                    f"nohup sh -c 'CLASSPATH={REMOTE_DEX_PATH} app_process / "
+                    f"com.droidhands.agent.DroidUiAgent {self.socket_name} {int(self.idle_timeout_ms)} {local_sha} "
+                    f">{remote_log} 2>&1 </dev/null &' >/dev/null 2>&1 </dev/null"
+                )
+                try:
+                    self._adb("shell", launch_shell, timeout=5.0, check=False)
+                except subprocess.TimeoutExpired:
+                    pass
+                deadline = time.monotonic() + self.connect_timeout
+                while time.monotonic() < deadline:
+                    if self._try_attach_existing_locked(local_sha):
+                        return
+                    time.sleep(0.15)
+                raise AgentError(
+                    "AGENT_START_FAILED",
+                    f"Persistent agent did not respond to ping within {self.connect_timeout}s",
+                )
 
             launch_cmd = [
                 self.adb_bin,
                 "-s",
                 self.serial,
                 "shell",
-                f"CLASSPATH={REMOTE_DEX_PATH} app_process / com.droidhands.agent.DroidUiAgent {self.socket_name}",
+                f"CLASSPATH={REMOTE_DEX_PATH} app_process / com.droidhands.agent.DroidUiAgent {self.socket_name} 0 {local_sha}",
             ]
             proc = subprocess.Popen(
                 launch_cmd,
@@ -227,6 +329,7 @@ class DroidAgentClient:
                 raise AgentError("AGENT_PING_FAILED", f"Agent ping failed: {ping}")
             self.sdk_int = int(ping.get("sdk") or 0)
             self._connected = True
+            self._attached_persistent = False
 
     def _connect_socket_locked(self) -> None:
         self._close_socket_locked()
@@ -302,7 +405,11 @@ class DroidAgentClient:
             try:
                 return self._rpc_locked(payload, timeout=timeout)
             except AgentError:
-                if not retry_reconnect or self._forward_port is None or self._proc is None or self._proc.poll() is not None:
+                if (
+                    not retry_reconnect
+                    or self._forward_port is None
+                    or (self._proc is not None and self._proc.poll() is not None)
+                ):
                     raise
                 self._connect_socket_locked()
                 self._connected = True
@@ -489,7 +596,13 @@ class DroidAgentClient:
                     except Exception:
                         pass
 
-    def close(self) -> None:
+    def close(self, *, shutdown_agent: Optional[bool] = None) -> None:
         with self._rpc_lock:
             self._closed = True
-            self._teardown_locked(send_shutdown=True)
+            if shutdown_agent is None:
+                shutdown_agent = not (self.keep_alive and self._attached_persistent)
+            if shutdown_agent:
+                self._teardown_locked(send_shutdown=True)
+            else:
+                self._close_socket_locked()
+                self._connected = False

@@ -6,13 +6,14 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from .adb import AdbClient, AdbError, find_adb_binary, preflight_device_state, resolve_serial
+from .adb import AdbClient, AdbError, dump_ui_nodes, find_adb_binary, preflight_device_state, resolve_serial
 from .apps import PROFILES_BY_NAME, resolve_profile
 from .chat import auto_chat, inspection_fields, perform_agent_action, send_prompt
-from .completion import CompletionConfig, wait_for_completion
+from .completion import CompletionConfig, wait_for_completion, wait_for_media_completion
+from .media import capture_image_result
 from .screenrecord import DEFAULT_RECORD_BIT_RATE, VALID_RECORD_BACKENDS, record_screen
 from .screenshot import VALID_CROP_MODES, PrivacyBlockedError, capture_clean, crop_clean_file
-from .xml_ui import detect_safety_or_blocker, parse_ui_nodes
+from .xml_ui import detect_safety_or_blocker
 
 
 def _emit_json(payload: Dict[str, Any], exit_code: int = 0) -> int:
@@ -126,6 +127,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_wait.add_argument("--initial-sleep", type=float, default=None, help="Initial quiet sleep seconds before first XML poll.")
     p_wait.add_argument("--poll-interval", type=float, default=None, help="Seconds between XML dumps.")
     p_wait.add_argument("--timeout", type=float, default=None, help="Max total wait seconds.")
+    p_wait.add_argument("--media", action="store_true", help="Wait for AI image/media generation instead of streaming text.")
     p_wait.add_argument("--wake", action="store_true", help="Wake asleep screen and swipe up before polling.")
 
     # 6. chat
@@ -169,6 +171,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_rec.add_argument("--tail-seconds", type=float, default=0.8, help="Trailing hold seconds after scrolling finishes (default: 0.8).")
     p_rec.add_argument("--app", default="auto", choices=["auto", *PROFILES_BY_NAME.keys()], help="Target app profile for --scroll-to-bottom bottom-toolbar detection.")
     p_rec.add_argument("--wake", action="store_true", help="Wake asleep screen and swipe up before recording.")
+
+    # 8. media-capture
+    p_media = sub.add_parser("media-capture", help="Open generated image lightbox to capture clean preview PNG and/or pull saved original.")
+    _add_common_device_args(p_media)
+    p_media.add_argument("--preview-out", default=None, help="Output path for clean full-screen preview PNG.")
+    p_media.add_argument("--original-out", default=None, help="Output path to tap Save and pull watermark-free original image.")
+    p_media.add_argument("--app", default="auto", choices=["auto", *PROFILES_BY_NAME.keys()], help="Target app profile.")
+    p_media.add_argument("--keep-remote", action="store_true", help="Keep the saved image copy on Android /sdcard after pulling.")
+    p_media.add_argument("--wake", action="store_true", help="Wake asleep screen before capturing.")
 
     return parser
 
@@ -224,192 +235,235 @@ def main(argv: Optional[List[str]] = None) -> int:
             )
 
         adb = AdbClient.connect(serial=args.serial, adb_bin=adb_bin)
+        try:
+            if args.command == "inspect":
+                state = preflight_device_state(adb, args.wake, include_ime=True)
+                nodes = None
+                dump_error = None
+                if state.wakefulness == "Awake" and not state.locked:
+                    try:
+                        nodes = dump_ui_nodes(adb)
+                    except (AdbError, ValueError) as exc:
+                        dump_error = str(exc)
+                blocker = detect_safety_or_blocker(nodes or [], foreground_pkg=state.foreground_package, check_privacy=True)
+                payload = {
+                    "ok": True,
+                    "serial": adb.serial,
+                    "ui_digest": [],
+                    **inspection_fields(state, nodes, args.max_items, blocker=blocker),
+                }
+                if blocker:
+                    payload["blocker"] = blocker.to_dict()
+                if dump_error:
+                    payload["dump_warning"] = dump_error
+                return _emit_json(payload, exit_code=0)
 
-        if args.command == "inspect":
-            state = preflight_device_state(adb, args.wake, include_ime=True)
-            nodes = None
-            dump_error = None
-            if state.wakefulness == "Awake" and not state.locked:
+            if args.command == "act":
+                res = perform_agent_action(
+                    adb, launch=args.launch, tap_desc=args.tap_desc, tap_text=args.tap_text,
+                    tap_label=args.tap_label, text_contains=args.contains, tap_xy=args.tap,
+                    swipe_coords=args.swipe, swipe_duration_ms=args.duration_ms, key_back=args.back,
+                    dismiss_keyboard=args.dismiss_keyboard, y_min=args.y_min, y_max=args.y_max,
+                    match_index=args.index, settle_sec=args.settle, launch_wait_sec=args.launch_wait,
+                    inspect_after=not args.no_inspect, max_items=args.max_items, wake=args.wake,
+                )
+                return _emit_json(res.to_dict(), exit_code=_exit_code_for_status(res.ok, res.status))
+
+            if args.command == "shot":
                 try:
-                    nodes = parse_ui_nodes(adb.dump_ui_xml())
-                except (AdbError, ValueError) as exc:
-                    dump_error = str(exc)
-            blocker = detect_safety_or_blocker(nodes or [], foreground_pkg=state.foreground_package, check_privacy=True)
-            payload = {
-                "ok": True,
-                "serial": adb.serial,
-                "ui_digest": [],
-                **inspection_fields(state, nodes, args.max_items, blocker=blocker),
-            }
-            if blocker:
-                payload["blocker"] = blocker.to_dict()
-            if dump_error:
-                payload["dump_warning"] = dump_error
-            return _emit_json(payload, exit_code=0)
+                    shots = capture_clean(
+                        adb=adb,
+                        out_path=Path(args.out),
+                        mode=args.mode,
+                        top=args.top,
+                        bottom=args.bottom,
+                        check_privacy=not args.allow_private,
+                        raw_out_path=Path(args.raw_out) if args.raw_out else None,
+                        scroll_pages=args.scroll_pages,
+                        scroll_to_top=args.scroll_to_top,
+                        max_top_swipes=args.max_top_swipes,
+                        wake=args.wake,
+                    )
+                except PrivacyBlockedError as exc:
+                    return _emit_json(
+                        {
+                            "ok": False,
+                            "status": "blocked",
+                            "reason": exc.blocker.reason,
+                            "serial": adb.serial,
+                            "blocker": exc.blocker.to_dict(),
+                        },
+                        exit_code=3,
+                    )
+                return _emit_json(
+                    {
+                        "ok": True,
+                        "status": "captured",
+                        "serial": adb.serial,
+                        "screenshots": [s.to_dict() for s in shots],
+                    },
+                    exit_code=0,
+                )
 
-        if args.command == "act":
-            res = perform_agent_action(
-                adb, launch=args.launch, tap_desc=args.tap_desc, tap_text=args.tap_text,
-                tap_label=args.tap_label, text_contains=args.contains, tap_xy=args.tap,
-                swipe_coords=args.swipe, swipe_duration_ms=args.duration_ms, key_back=args.back,
-                dismiss_keyboard=args.dismiss_keyboard, y_min=args.y_min, y_max=args.y_max,
-                match_index=args.index, settle_sec=args.settle, launch_wait_sec=args.launch_wait,
-                inspect_after=not args.no_inspect, max_items=args.max_items, wake=args.wake,
-            )
-            return _emit_json(res.to_dict(), exit_code=_exit_code_for_status(res.ok, res.status))
-
-        if args.command == "shot":
-            try:
-                shots = capture_clean(
+            if args.command == "send":
+                assert prevalidated_prompt is not None
+                res = send_prompt(
                     adb=adb,
+                    prompt=prevalidated_prompt,
+                    app=args.app,
+                    allow_append=args.allow_append,
+                    click_send=not args.no_click_send,
+                    wake=args.wake,
+                )
+                return _emit_json(res.to_dict(), exit_code=_exit_code_for_status(res.ok, res.status))
+
+            if args.command == "wait":
+                if args.initial_sleep is not None and args.initial_sleep < 0:
+                    raise ValueError("initial_sleep must be >= 0.")
+                if args.poll_interval is not None and args.poll_interval <= 0:
+                    raise ValueError("poll_interval must be > 0.")
+                if args.timeout is not None and args.timeout <= 0:
+                    raise ValueError("timeout must be > 0.")
+
+                state = preflight_device_state(adb, args.wake)
+                fg_pkg = state.foreground_package
+                profile = resolve_profile(args.app, foreground_package=fg_pkg)
+                if args.media:
+                    res = wait_for_media_completion(
+                        adb=adb,
+                        profile=profile,
+                        prompt=args.prompt,
+                        timeout=args.timeout if args.timeout is not None else 120.0,
+                        initial_sleep=args.initial_sleep if args.initial_sleep is not None else 4.0,
+                        poll_interval=args.poll_interval if args.poll_interval is not None else 2.5,
+                        foreground_pkg=fg_pkg,
+                        wake=args.wake,
+                        initial_state=state,
+                    )
+                else:
+                    cfg = CompletionConfig.for_profile(
+                        profile,
+                        initial_sleep=args.initial_sleep,
+                        poll_interval=args.poll_interval,
+                        timeout=args.timeout,
+                    )
+                    res = wait_for_completion(
+                        adb=adb,
+                        profile=profile,
+                        prompt=args.prompt,
+                        config=cfg,
+                        foreground_pkg=fg_pkg,
+                        wake=args.wake,
+                        initial_state=state,
+                    )
+                final_fg = res.observed_package or fg_pkg
+                result_app = profile.name
+                if res.polls == 0:
+                    if res.reason in ("SCREEN_ASLEEP", "DEVICE_LOCKED"):
+                        final_fg = None
+                    elif res.reason == "NOTIFICATION_SHADE_OPEN":
+                        final_fg = "com.android.systemui"
+                    if res.reason in ("SCREEN_ASLEEP", "DEVICE_LOCKED", "NOTIFICATION_SHADE_OPEN"):
+                        result_app = args.app
+                payload = {
+                    "serial": adb.serial,
+                    "app": result_app,
+                    "package": final_fg,
+                    **res.to_dict(),
+                }
+                return _emit_json(payload, exit_code=_exit_code_for_status(res.ok, res.status))
+
+            if args.command == "chat":
+                assert prevalidated_prompt is not None
+                res = auto_chat(
+                    adb=adb,
+                    prompt=prevalidated_prompt,
                     out_path=Path(args.out),
-                    mode=args.mode,
-                    top=args.top,
-                    bottom=args.bottom,
-                    check_privacy=not args.allow_private,
-                    raw_out_path=Path(args.raw_out) if args.raw_out else None,
+                    app=args.app,
+                    allow_append=args.allow_append,
+                    wake=args.wake,
+                    initial_sleep=args.initial_sleep,
+                    poll_interval=args.poll_interval,
+                    timeout=args.timeout,
+                    crop_mode=args.crop_mode,
                     scroll_pages=args.scroll_pages,
                     scroll_to_top=args.scroll_to_top,
                     max_top_swipes=args.max_top_swipes,
+                    raw_out_path=Path(args.raw_out) if args.raw_out else None,
+                    diag_out_path=Path(args.diag_out) if args.diag_out else None,
+                    record_out_path=Path(args.record_out) if args.record_out else None,
+                    record_seconds=args.record_seconds,
+                    record_bit_rate=args.record_bit_rate,
+                    record_tail_seconds=args.record_tail_seconds,
+                    record_scroll_to_bottom=not args.no_record_scroll,
+                    record_backend=args.record_backend,
+                    scrcpy_bin=args.scrcpy_bin,
+                    verify_video=not args.no_verify_video,
+                )
+                return _emit_json(res.to_dict(), exit_code=_exit_code_for_status(res.ok, res.status))
+
+            if args.command == "record":
+                payload = record_screen(
+                    adb=adb,
+                    out_path=Path(args.out),
+                    seconds=args.seconds,
+                    bit_rate=args.bit_rate,
+                    backend=args.backend,
+                    scrcpy_bin=args.scrcpy_bin,
+                    verify_video=not args.no_verify_video,
+                    scroll_to_bottom=args.scroll_to_bottom,
+                    app=args.app,
                     wake=args.wake,
+                    tail_seconds=args.tail_seconds,
                 )
-            except PrivacyBlockedError as exc:
-                return _emit_json(
-                    {
-                        "ok": False,
-                        "status": "blocked",
-                        "reason": exc.blocker.reason,
-                        "serial": adb.serial,
-                        "blocker": exc.blocker.to_dict(),
-                    },
-                    exit_code=3,
+                return _emit_json(payload, exit_code=0)
+
+            if args.command == "media-capture":
+                if not args.preview_out and not args.original_out:
+                    raise ValueError("Provide at least one of --preview-out or --original-out.")
+                state = preflight_device_state(adb, args.wake)
+                if state.wakefulness in ("Asleep", "Dozing"):
+                    raise AdbError("SCREEN_ASLEEP", "Device screen is asleep; pass --wake or wake screen first.")
+                if state.locked:
+                    raise AdbError("DEVICE_LOCKED", "Device lockscreen is active; unlock before capturing.")
+                profile = resolve_profile(args.app, foreground_package=state.foreground_package)
+                res = capture_image_result(
+                    adb=adb,
+                    out_preview=Path(args.preview_out) if args.preview_out else None,
+                    out_original=Path(args.original_out) if args.original_out else None,
+                    profile=profile,
+                    expected_pkg=profile.package or state.foreground_package,
+                    remove_remote_saved=not args.keep_remote,
                 )
-            return _emit_json(
-                {
-                    "ok": True,
-                    "status": "captured",
-                    "serial": adb.serial,
-                    "screenshots": [s.to_dict() for s in shots],
-                },
-                exit_code=0,
-            )
+                return _emit_json({"serial": adb.serial, "app": profile.name, **res.to_dict()}, exit_code=0)
 
-        if args.command == "send":
-            assert prevalidated_prompt is not None
-            res = send_prompt(
-                adb=adb,
-                prompt=prevalidated_prompt,
-                app=args.app,
-                allow_append=args.allow_append,
-                click_send=not args.no_click_send,
-                wake=args.wake,
-            )
-            return _emit_json(res.to_dict(), exit_code=_exit_code_for_status(res.ok, res.status))
-
-        if args.command == "wait":
-            if args.initial_sleep is not None and args.initial_sleep < 0:
-                raise ValueError("initial_sleep must be >= 0.")
-            if args.poll_interval is not None and args.poll_interval <= 0:
-                raise ValueError("poll_interval must be > 0.")
-            if args.timeout is not None and args.timeout <= 0:
-                raise ValueError("timeout must be > 0.")
-
-            state = preflight_device_state(adb, args.wake)
-            fg_pkg = state.foreground_package
-            profile = resolve_profile(args.app, foreground_package=fg_pkg)
-            cfg = CompletionConfig.for_profile(
-                profile,
-                initial_sleep=args.initial_sleep,
-                poll_interval=args.poll_interval,
-                timeout=args.timeout,
-            )
-            res = wait_for_completion(
-                adb=adb,
-                profile=profile,
-                prompt=args.prompt,
-                config=cfg,
-                foreground_pkg=fg_pkg,
-                wake=args.wake,
-                initial_state=state,
-            )
-            final_fg = res.observed_package or fg_pkg
-            result_app = profile.name
-            if res.polls == 0:
-                if res.reason in ("SCREEN_ASLEEP", "DEVICE_LOCKED"):
-                    final_fg = None
-                elif res.reason == "NOTIFICATION_SHADE_OPEN":
-                    final_fg = "com.android.systemui"
-                if res.reason in ("SCREEN_ASLEEP", "DEVICE_LOCKED", "NOTIFICATION_SHADE_OPEN"):
-                    result_app = args.app
-            payload = {
-                "serial": adb.serial,
-                "app": result_app,
-                "package": final_fg,
-                **res.to_dict(),
-            }
-            return _emit_json(payload, exit_code=_exit_code_for_status(res.ok, res.status))
-
-        if args.command == "chat":
-            assert prevalidated_prompt is not None
-            res = auto_chat(
-                adb=adb,
-                prompt=prevalidated_prompt,
-                out_path=Path(args.out),
-                app=args.app,
-                allow_append=args.allow_append,
-                wake=args.wake,
-                initial_sleep=args.initial_sleep,
-                poll_interval=args.poll_interval,
-                timeout=args.timeout,
-                crop_mode=args.crop_mode,
-                scroll_pages=args.scroll_pages,
-                scroll_to_top=args.scroll_to_top,
-                max_top_swipes=args.max_top_swipes,
-                raw_out_path=Path(args.raw_out) if args.raw_out else None,
-                diag_out_path=Path(args.diag_out) if args.diag_out else None,
-                record_out_path=Path(args.record_out) if args.record_out else None,
-                record_seconds=args.record_seconds,
-                record_bit_rate=args.record_bit_rate,
-                record_tail_seconds=args.record_tail_seconds,
-                record_scroll_to_bottom=not args.no_record_scroll,
-                record_backend=args.record_backend,
-                scrcpy_bin=args.scrcpy_bin,
-                verify_video=not args.no_verify_video,
-            )
-            return _emit_json(res.to_dict(), exit_code=_exit_code_for_status(res.ok, res.status))
-
-        if args.command == "record":
-            payload = record_screen(
-                adb=adb,
-                out_path=Path(args.out),
-                seconds=args.seconds,
-                bit_rate=args.bit_rate,
-                backend=args.backend,
-                scrcpy_bin=args.scrcpy_bin,
-                verify_video=not args.no_verify_video,
-                scroll_to_bottom=args.scroll_to_bottom,
-                app=args.app,
-                wake=args.wake,
-                tail_seconds=args.tail_seconds,
-            )
-            return _emit_json(payload, exit_code=0)
-
-        return _emit_json({"ok": False, "status": "error", "reason": "UNKNOWN_COMMAND"}, exit_code=1)
+            return _emit_json({"ok": False, "status": "error", "reason": "UNKNOWN_COMMAND"}, exit_code=1)
+        finally:
+            close_fn = getattr(adb, "close", None)
+            if callable(close_fn):
+                close_fn()
 
     except AdbError as exc:
-        status = (
-            "needs_agent"
-            if exc.code in (
-                "NO_DEVICE",
-                "AMBIGUOUS_DEVICE",
-                "DEVICE_OFFLINE",
-                "PRIVACY_CHECK_UNVERIFIABLE",
-                "SCREEN_ASLEEP",
-                "DEVICE_LOCKED",
-                "IME_KEYBOARD_OCCLUDING",
-            )
-            else "error"
-        )
+        if exc.code == "PAYMENT_BLOCKED":
+            status = "blocked"
+        elif exc.code in (
+            "NO_DEVICE",
+            "AMBIGUOUS_DEVICE",
+            "DEVICE_OFFLINE",
+            "PRIVACY_CHECK_UNVERIFIABLE",
+            "SCREEN_ASLEEP",
+            "DEVICE_LOCKED",
+            "IME_KEYBOARD_OCCLUDING",
+            "QUOTA_OR_MEMBERSHIP_REQUIRED",
+            "ATTACHMENT_NOT_CONFIRMED",
+            "MEDIA_IMAGE_NOT_FOUND",
+            "LIGHTBOX_NOT_OPENED",
+            "SAVE_BUTTON_NOT_FOUND",
+            "ORIGINAL_IMAGE_SAVE_TIMEOUT",
+        ):
+            status = "needs_agent"
+        else:
+            status = "error"
         return _emit_json(
             {
                 "ok": False,

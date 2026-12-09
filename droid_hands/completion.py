@@ -26,6 +26,24 @@ from .xml_ui import (
 )
 
 
+MEDIA_BUSY_SUBSTRINGS: Tuple[str, ...] = (
+    "正在生成",
+    "正在绘制",
+    "绘制中",
+    "生成中",
+    "图片生成中",
+    "正在创作",
+    "思考中",
+)
+MEDIA_READY_LABELS = frozenset({
+    "变高清",
+    "局部改图",
+    "图片改字",
+    "扩图",
+    "保存原图",
+    "下载原图",
+})
+
 _BUSY_BADGE_ALLOWED_COMMA_RE = re.compile(r"，\s*(请稍|预计|大约|约需)")
 _MD_LINE_PREFIX_RE = re.compile(r"^(?:#{1,6}\s+|[0-9]{1,3}[.、）)]\s*|[-*+•·]\s+|>\s*)")
 _MD_TABLE_SEP_LINE_RE = re.compile(r"^\s*\|?(?:\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?\s*$")
@@ -313,6 +331,31 @@ def _is_busy_status_badge(text: str, profile: AppProfile) -> Optional[str]:
     return None
 
 
+def _is_deepseek_ghost_stop(
+    nodes: Sequence[UiNode],
+    target_pkg: Optional[str],
+) -> bool:
+    """
+    DeepSeek's Jetpack Compose Crossfade occasionally retains a stale 0-alpha `View(desc="停止",
+    clickable=False)` beside the restored idle `切换至语音` voice icon right after finishing a turn.
+    Treat it as a ghost only when NO clickable stop button exists and idle `切换至语音` is visible.
+    """
+    if target_pkg != "com.deepseek.chat":
+        return False
+    saw_ghost_stop = False
+    saw_idle_voice = False
+    for n in nodes:
+        if not n.is_visible:
+            continue
+        if n.y1 >= 1800 and n.desc in ("切换至语音", "切换至语音输入"):
+            saw_idle_voice = True
+        if n.y1 >= 230 and n.width <= 360 and n.height <= 260 and n.desc in ("取消", "停止", "停止生成", "停止回答", "暂停生成"):
+            if n.clickable or n.desc != "停止":
+                return False
+            saw_ghost_stop = True
+    return saw_ghost_stop and saw_idle_voice
+
+
 def has_active_busy_control(
     nodes: Sequence[UiNode],
     profile: AppProfile,
@@ -496,6 +539,11 @@ def _analyze_turn_state(
     edit_boxes = [
         n.bounds for n in app_nodes if n.is_visible and "EditText" in n.cls and n.y1 >= 1400
     ]
+    bottom_chrome_ys = [
+        n.y1
+        for n in app_nodes
+        if n.is_visible and n.text and "EditText" not in n.cls and n.y1 >= 1700 and _norm_text(n.text) in chrome_norm
+    ]
 
     content_nodes: List[UiNode] = []
     for n in app_nodes:
@@ -514,6 +562,14 @@ def _analyze_turn_state(
                 continue
         nt = _norm_text(n.text)
         if not nt or nt in chrome_norm:
+            continue
+        if (
+            bottom_chrome_ys
+            and n.y1 >= 1700
+            and len(n.text.strip()) <= 14
+            and n.height <= 80
+            and any(abs(n.y1 - cy) <= 28 for cy in bottom_chrome_ys)
+        ):
             continue
         content_nodes.append(n)
 
@@ -642,9 +698,12 @@ def _analyze_turn_state(
     novel_texts = [n.text for n in novel_nodes]
 
     # Busy check:
-    # 1. Explicit stop/cancel button (`取消` / `停止生成` / etc.) always means busy.
+    # 1. Explicit stop/cancel button (`取消` / `停止生成` / etc.) always means busy,
+    #    except DeepSeek's stale non-clickable Compose Crossfade ghost `停止` beside idle `切换至语音`.
     # 2. Short status badge (`思考中...` / `正在绘制...` / `执行脚本中 >`) at/below prompt means busy
     #    ONLY while no current-turn completion bar has appeared below the reply.
+    if busy_ctrl is not None and has_done_marker and bool(novel_texts) and _is_deepseek_ghost_stop(app_nodes, target_pkg):
+        busy_ctrl = None
     if busy_ctrl is not None:
         return content_texts, novel_texts, True, f"desc={busy_ctrl}", False, None, bool(novel_texts)
 
@@ -764,6 +823,282 @@ def _inspect_nodes_package_drift(
     return None, app_pkgs[0]
 
 
+def find_media_image_nodes(
+    nodes: Sequence[UiNode],
+    *,
+    expected_pkg: Optional[str] = None,
+    min_width: int = 320,
+    min_height: int = 320,
+) -> List[UiNode]:
+    """Locate visible generated-image containers inside the chat viewport, newest/bottom-most first."""
+    scored: List[Tuple[int, int, UiNode]] = []
+    for n in nodes or ():
+        if not n.is_visible or not _node_allowed_for_chat(n, expected_pkg):
+            continue
+        w, h = n.width, n.height
+        if w < min_width or h < min_height:
+            continue
+        if n.y1 < 200 or n.y2 > 1940:
+            continue
+        if w > 1030 and h > 1400:
+            continue
+        cls = n.cls or ""
+        txt = (n.text or "").strip()
+        if "ImageView" not in cls and not (n.clickable and len(txt) <= 12):
+            continue
+        scored.append((n.y2, w * h, n))
+    scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return [item[2] for item in scored]
+
+
+def _media_snapshot(
+    nodes: Sequence[UiNode],
+    expected_pkg: Optional[str] = None,
+) -> Tuple[Tuple[Tuple[str, Tuple[int, int, int, int]], ...], bool, Tuple[str, ...]]:
+    """Compact signature of visible media containers, action chips, and tail text."""
+    media_nodes = find_media_image_nodes(nodes, expected_pkg=expected_pkg)
+    media_sig = tuple((n.short_id or n.short_cls, n.bounds) for n in media_nodes[:6])
+    has_ready_label = any(
+        n.is_visible
+        and _node_allowed_for_chat(n, expected_pkg)
+        and 200 <= n.y1 <= 1980
+        and ((n.text or "").strip() in MEDIA_READY_LABELS or (n.desc or "").strip() in MEDIA_READY_LABELS)
+        for n in (nodes or ())
+    )
+    tail_texts: List[str] = []
+    for n in nodes or ():
+        if not n.is_visible or not _node_allowed_for_chat(n, expected_pkg):
+            continue
+        if "EditText" in (n.cls or "") or n.y1 < 220 or n.y2 > 1950:
+            continue
+        t = (n.text or "").strip()
+        if len(t) >= 2:
+            tail_texts.append(t[:40])
+    return media_sig, has_ready_label, tuple(tail_texts[-6:])
+
+
+def _media_busy_reason(
+    nodes: Sequence[UiNode],
+    profile: AppProfile,
+    expected_pkg: Optional[str] = None,
+) -> Optional[str]:
+    ctrl = has_active_busy_control(nodes, profile, expected_pkg=expected_pkg)
+    if ctrl:
+        return ctrl
+    for n in nodes or ():
+        if not n.is_visible or not _node_allowed_for_chat(n, expected_pkg):
+            continue
+        if n.y1 < 220 or n.y2 > 1980 or "EditText" in (n.cls or ""):
+            continue
+        badge = _is_busy_status_badge(n.text, profile)
+        if badge:
+            return badge
+        t = (n.text or "").strip()
+        if t and len(t) <= 36 and "\n" not in t:
+            for sub in MEDIA_BUSY_SUBSTRINGS:
+                if sub in t:
+                    return sub
+    return None
+
+
+def _preflight_completion_wait(
+    adb: AdbClient,
+    profile: AppProfile,
+    foreground_pkg: Optional[str],
+    wake: bool,
+    sleep_fn: Callable[[float], None],
+    clock_fn: Callable[[], float],
+    start_ts: float,
+    initial_state: Optional[DeviceStateSnapshot],
+) -> Tuple[Optional[DeviceStateSnapshot], Optional[str], Optional[CompletionResult]]:
+    if initial_state is not None and not (wake and initial_state.wakefulness in ("Asleep", "Dozing")):
+        state = initial_state
+    else:
+        state = preflight_device_state(adb, wake, sleep_fn)
+    screen_err = _screen_error(state)
+    if screen_err is not None:
+        return None, None, CompletionResult(
+            ok=False,
+            status="needs_agent",
+            reason=screen_err[0],
+            elapsed_sec=clock_fn() - start_ts,
+            polls=0,
+            message=screen_err[1],
+        )
+
+    if state.notification_shade_open:
+        return None, None, CompletionResult(
+            ok=False,
+            status="needs_agent",
+            reason="NOTIFICATION_SHADE_OPEN",
+            elapsed_sec=clock_fn() - start_ts,
+            polls=0,
+            message="System notification shade / control center is covering the screen; collapse it before waiting.",
+        )
+
+    eff_fg = state.foreground_package or foreground_pkg
+    if eff_fg in NON_CHAT_SYSTEM_PACKAGES:
+        return None, None, CompletionResult(
+            ok=False,
+            status="needs_agent",
+            reason="WRONG_FOREGROUND_APP",
+            elapsed_sec=clock_fn() - start_ts,
+            polls=0,
+            message=(
+                f"Device is currently on system/launcher package {eff_fg!r}, not an open chat app. "
+                "Agent should open/switch to the target chat app first."
+            ),
+            observed_package=eff_fg,
+        )
+    if profile.package and eff_fg and eff_fg != profile.package:
+        return None, None, CompletionResult(
+            ok=False,
+            status="needs_agent",
+            reason="WRONG_FOREGROUND_APP",
+            elapsed_sec=clock_fn() - start_ts,
+            polls=0,
+            message=(
+                f"Expected foreground package {profile.package!r} ({profile.display_name}), "
+                f"but found {eff_fg!r}."
+            ),
+            observed_package=eff_fg,
+        )
+    return state, (profile.package or eff_fg), None
+
+
+def _validate_poll_screen_and_blockers(
+    adb: AdbClient,
+    nodes: Sequence[UiNode],
+    polls: int,
+    state: DeviceStateSnapshot,
+    expected_pkg: Optional[str],
+    profile: AppProfile,
+    wake: bool,
+    sleep_fn: Callable[[float], None],
+    clock_fn: Callable[[], float],
+    start_ts: float,
+) -> Tuple[DeviceStateSnapshot, Optional[str], Optional[CompletionResult]]:
+    drifted_pkg, next_expected_pkg = _inspect_nodes_package_drift(nodes, expected_pkg)
+    has_systemui_body = any(
+        n.is_visible and n.package == "com.android.systemui" and n.y2 > 225 for n in nodes
+    )
+    needs_state_check = (
+        polls == 1
+        or not nodes
+        or drifted_pkg is not None
+        or has_systemui_body
+    )
+    if needs_state_check:
+        state = preflight_device_state(adb, wake, sleep_fn)
+        screen_err = _screen_error(state)
+        if screen_err is not None:
+            return state, expected_pkg, CompletionResult(
+                ok=False,
+                status="needs_agent",
+                reason=screen_err[0],
+                elapsed_sec=clock_fn() - start_ts,
+                polls=polls,
+                message=screen_err[1],
+                ui_digest=build_ui_digest(nodes),
+                last_nodes=tuple(nodes),
+            )
+        poll_fg = state.foreground_package
+    else:
+        poll_fg = next_expected_pkg or expected_pkg or state.foreground_package
+
+    blocker = detect_safety_or_blocker(
+        nodes,
+        foreground_pkg=poll_fg or expected_pkg,
+        check_privacy=True,
+    )
+    if blocker is not None:
+        return state, expected_pkg, CompletionResult(
+            ok=False,
+            status=blocker.status,
+            reason=blocker.reason,
+            elapsed_sec=clock_fn() - start_ts,
+            polls=polls,
+            message=blocker.message,
+            blocker=blocker,
+            ui_digest=build_ui_digest(nodes),
+            last_nodes=tuple(nodes),
+        )
+
+    if state.notification_shade_open:
+        return state, expected_pkg, CompletionResult(
+            ok=False,
+            status="needs_agent",
+            reason="NOTIFICATION_SHADE_OPEN",
+            elapsed_sec=clock_fn() - start_ts,
+            polls=polls,
+            message="System notification shade / control center opened during completion wait.",
+            ui_digest=build_ui_digest(nodes),
+            last_nodes=tuple(nodes),
+        )
+
+    if poll_fg in NON_CHAT_SYSTEM_PACKAGES or (
+        expected_pkg and poll_fg and poll_fg != expected_pkg
+    ):
+        return state, expected_pkg, CompletionResult(
+            ok=False,
+            status="needs_agent",
+            reason="WRONG_FOREGROUND_APP",
+            elapsed_sec=clock_fn() - start_ts,
+            polls=polls,
+            message=(
+                f"Foreground app drifted from {expected_pkg or profile.display_name!r} "
+                f"to {poll_fg!r} during completion wait."
+            ),
+            ui_digest=build_ui_digest(nodes),
+            last_nodes=tuple(nodes),
+            observed_package=poll_fg,
+        )
+
+    expected_pkg = next_expected_pkg
+    if drifted_pkg is not None:
+        return state, expected_pkg, CompletionResult(
+            ok=False,
+            status="needs_agent",
+            reason="WRONG_FOREGROUND_APP",
+            elapsed_sec=clock_fn() - start_ts,
+            polls=polls,
+            message=(
+                f"Visible UI belongs to {drifted_pkg!r} instead of target chat app "
+                f"{expected_pkg or profile.display_name!r} (app may have crashed to launcher, switched, or been covered by a floating window)."
+            ),
+            ui_digest=build_ui_digest(nodes),
+            last_nodes=tuple(nodes),
+            observed_package=drifted_pkg,
+        )
+    return state, expected_pkg, None
+
+
+def _sleep_or_wait_quiet(
+    agent: Any,
+    wait_sec: float,
+    sleep_fn: Callable[[float], None],
+    *,
+    quiet_ms: int = 550,
+    min_wait_ms: Optional[int] = None,
+) -> Tuple[Any, Optional[List[UiNode]]]:
+    if agent is not None:
+        try:
+            eff_min = (350 if wait_sec >= 0.4 else max(50, int(wait_sec * 1000))) if min_wait_ms is None else min_wait_ms
+            t_ms = max(quiet_ms, int(wait_sec * 1000))
+            _, q_nodes, _ = agent.wait_quiet(
+                quiet_ms=quiet_ms,
+                timeout_ms=t_ms,
+                min_wait_ms=min(eff_min, t_ms),
+                include_tree=True,
+            )
+            return agent, q_nodes if q_nodes else None
+        except AgentError:
+            sleep_fn(wait_sec)
+            return None, None
+    sleep_fn(wait_sec)
+    return agent, None
+
+
 def wait_for_completion(
     adb: AdbClient,
     profile: AppProfile,
@@ -803,80 +1138,25 @@ def wait_for_completion(
     last_was_busy = False
     saw_any_reply = False
 
-    if initial_state is not None and not (wake and initial_state.wakefulness in ("Asleep", "Dozing")):
-        state = initial_state
-    else:
-        state = preflight_device_state(adb, wake, sleep_fn)
-    screen_err = _screen_error(state)
-    if screen_err is not None:
-        return CompletionResult(
-            ok=False,
-            status="needs_agent",
-            reason=screen_err[0],
-            elapsed_sec=clock_fn() - start_ts,
-            polls=0,
-            message=screen_err[1],
-        )
+    state_res, expected_pkg, early_err = _preflight_completion_wait(
+        adb, profile, foreground_pkg, wake, sleep_fn, clock_fn, start_ts, initial_state
+    )
+    if early_err is not None:
+        return early_err
+    assert state_res is not None
+    state = state_res
 
-    if state.notification_shade_open:
-        return CompletionResult(
-            ok=False,
-            status="needs_agent",
-            reason="NOTIFICATION_SHADE_OPEN",
-            elapsed_sec=clock_fn() - start_ts,
-            polls=0,
-            message="System notification shade / control center is covering the screen; collapse it before waiting.",
-        )
-
-    eff_fg = state.foreground_package or foreground_pkg
-    if eff_fg in NON_CHAT_SYSTEM_PACKAGES:
-        return CompletionResult(
-            ok=False,
-            status="needs_agent",
-            reason="WRONG_FOREGROUND_APP",
-            elapsed_sec=clock_fn() - start_ts,
-            polls=0,
-            message=(
-                f"Device is currently on system/launcher package {eff_fg!r}, not an open chat app. "
-                "Agent should open/switch to the target chat app first."
-            ),
-            observed_package=eff_fg,
-        )
-    if profile.package and eff_fg and eff_fg != profile.package:
-        return CompletionResult(
-            ok=False,
-            status="needs_agent",
-            reason="WRONG_FOREGROUND_APP",
-            elapsed_sec=clock_fn() - start_ts,
-            polls=0,
-            message=(
-                f"Expected foreground package {profile.package!r} ({profile.display_name}), "
-                f"but found {eff_fg!r}."
-            ),
-            observed_package=eff_fg,
-        )
-
-    expected_pkg: Optional[str] = profile.package or eff_fg
     active_poll_step = 0
     agent = _get_active_agent(adb) if sleep_fn is time.sleep else None
     prefetched_nodes: Optional[List[UiNode]] = None
 
     if cfg.initial_sleep > 0:
         if agent is not None:
-            try:
-                init_timeout_ms = min(4000, max(700, int(cfg.timeout * 1000)))
-                init_min_ms = min(750, max(0, int(cfg.initial_sleep * 1000)))
-                _, q_nodes, _ = agent.wait_quiet(
-                    quiet_ms=650,
-                    timeout_ms=init_timeout_ms,
-                    min_wait_ms=init_min_ms,
-                    include_tree=True,
-                )
-                if q_nodes:
-                    prefetched_nodes = q_nodes
-            except AgentError:
-                agent = None
-                sleep_fn(min(cfg.initial_sleep, cfg.timeout))
+            init_timeout_ms = min(4000, max(700, int(cfg.timeout * 1000)))
+            init_min_ms = min(750, max(0, int(cfg.initial_sleep * 1000)))
+            agent, prefetched_nodes = _sleep_or_wait_quiet(
+                agent, init_timeout_ms / 1000.0, sleep_fn, quiet_ms=650, min_wait_ms=init_min_ms
+            )
         else:
             sleep_fn(min(cfg.initial_sleep, cfg.timeout))
 
@@ -932,98 +1212,11 @@ def wait_for_completion(
             sleep_fn(min(err_sleep, rem))
             continue
 
-        drifted_pkg, next_expected_pkg = _inspect_nodes_package_drift(nodes, expected_pkg)
-        has_systemui_body = any(
-            n.is_visible and n.package == "com.android.systemui" and n.y2 > 225 for n in nodes
+        state, expected_pkg, blocker_err = _validate_poll_screen_and_blockers(
+            adb, nodes, polls, state, expected_pkg, profile, wake, sleep_fn, clock_fn, start_ts
         )
-        needs_state_check = (
-            polls == 1
-            or not nodes
-            or drifted_pkg is not None
-            or has_systemui_body
-        )
-        if needs_state_check:
-            state = preflight_device_state(adb, wake, sleep_fn)
-            screen_err = _screen_error(state)
-            if screen_err is not None:
-                return CompletionResult(
-                    ok=False,
-                    status="needs_agent",
-                    reason=screen_err[0],
-                    elapsed_sec=clock_fn() - start_ts,
-                    polls=polls,
-                    message=screen_err[1],
-                    ui_digest=build_ui_digest(nodes),
-                    last_nodes=tuple(nodes),
-                )
-            poll_fg = state.foreground_package
-        else:
-            poll_fg = next_expected_pkg or expected_pkg or state.foreground_package
-
-        blocker = detect_safety_or_blocker(
-            nodes,
-            foreground_pkg=poll_fg or expected_pkg,
-            check_privacy=True,
-        )
-        if blocker is not None:
-            return CompletionResult(
-                ok=False,
-                status=blocker.status,
-                reason=blocker.reason,
-                elapsed_sec=clock_fn() - start_ts,
-                polls=polls,
-                message=blocker.message,
-                blocker=blocker,
-                ui_digest=build_ui_digest(nodes),
-                last_nodes=tuple(nodes),
-            )
-
-        if state.notification_shade_open:
-            return CompletionResult(
-                ok=False,
-                status="needs_agent",
-                reason="NOTIFICATION_SHADE_OPEN",
-                elapsed_sec=clock_fn() - start_ts,
-                polls=polls,
-                message="System notification shade / control center opened during completion wait.",
-                ui_digest=build_ui_digest(nodes),
-                last_nodes=tuple(nodes),
-            )
-
-        if poll_fg in NON_CHAT_SYSTEM_PACKAGES or (
-            expected_pkg and poll_fg and poll_fg != expected_pkg
-        ):
-            return CompletionResult(
-                ok=False,
-                status="needs_agent",
-                reason="WRONG_FOREGROUND_APP",
-                elapsed_sec=clock_fn() - start_ts,
-                polls=polls,
-                message=(
-                    f"Foreground app drifted from {expected_pkg or profile.display_name!r} "
-                    f"to {poll_fg!r} during completion wait."
-                ),
-                ui_digest=build_ui_digest(nodes),
-                last_nodes=tuple(nodes),
-                observed_package=poll_fg,
-            )
-
-        expected_pkg = next_expected_pkg
-        if drifted_pkg is not None:
-            return CompletionResult(
-                ok=False,
-                status="needs_agent",
-                reason="WRONG_FOREGROUND_APP",
-                elapsed_sec=clock_fn() - start_ts,
-                polls=polls,
-                message=(
-                    f"Visible UI belongs to {drifted_pkg!r} instead of target chat app "
-                    f"{expected_pkg or profile.display_name!r} (app may have crashed to launcher, switched, or been covered by a floating window)."
-                ),
-                ui_digest=build_ui_digest(nodes),
-                last_nodes=tuple(nodes),
-                observed_package=drifted_pkg,
-            )
+        if blocker_err is not None:
+            return blocker_err
 
         (
             content_texts,
@@ -1135,6 +1328,211 @@ def wait_for_completion(
         polls=polls,
         reply_preview=_build_reply_preview(last_novel),
         reply_texts=tuple(last_novel),
+        ui_digest=build_ui_digest(last_nodes),
+        last_nodes=tuple(last_nodes),
+    )
+
+
+def wait_for_media_completion(
+    adb: AdbClient,
+    profile: AppProfile,
+    prompt: Optional[str] = None,
+    baseline_nodes: Sequence[UiNode] = (),
+    baseline_done_count: int = 0,
+    *,
+    timeout: float = 120.0,
+    initial_sleep: float = 4.0,
+    poll_interval: float = 2.5,
+    render_settle_sec: float = 2.5,
+    foreground_pkg: Optional[str] = None,
+    wake: bool = False,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    clock_fn: Callable[[], float] = time.monotonic,
+    initial_state: Optional[DeviceStateSnapshot] = None,
+) -> CompletionResult:
+    """
+    Media/image-generation completion detector eliminating multi-turn & long-prompt false timeouts.
+
+    Instead of relying on visible `done_count > baseline_done_count` (which breaks on Turn 2+ once
+    Turn 1's toolbar scrolls off-screen), tracks a three-signal state machine:
+      1. `busy_to_idle+media`: observed busy generation state (`停止`/`正在绘制`/etc.) transition to idle
+         with a visible media container / action chip / new done marker.
+      2. `done_marker+media`: idle with `done_now > baseline_done_count` and visible media or action chip.
+      3. `media_appeared`: idle with a changed media/text snapshot beyond `baseline_nodes` across 2 consecutive
+         idle polls (handles fast generations finishing before the first busy poll).
+    """
+    if initial_sleep < 0 or poll_interval <= 0 or timeout <= 0 or render_settle_sec < 0:
+        raise ValueError("wait_for_media_completion timing parameters must be positive (initial/settle >= 0).")
+
+    start_ts = clock_fn()
+    state_res, expected_pkg, early_err = _preflight_completion_wait(
+        adb, profile, foreground_pkg, wake, sleep_fn, clock_fn, start_ts, initial_state
+    )
+    if early_err is not None:
+        return early_err
+    assert state_res is not None
+    state = state_res
+
+    baseline_media_sig, _, baseline_tail_texts = _media_snapshot(baseline_nodes, expected_pkg=expected_pkg)
+    agent = _get_active_agent(adb) if sleep_fn is time.sleep else None
+    prefetched_nodes: Optional[List[UiNode]] = None
+
+    if initial_sleep > 0:
+        if agent is not None:
+            init_timeout_ms = min(5000, max(700, int(initial_sleep * 1000)))
+            init_min_ms = min(1500, max(0, int(initial_sleep * 1000)))
+            agent, prefetched_nodes = _sleep_or_wait_quiet(
+                agent, init_timeout_ms / 1000.0, sleep_fn, quiet_ms=700, min_wait_ms=init_min_ms
+            )
+        else:
+            sleep_fn(min(initial_sleep, timeout))
+
+    polls = 0
+    consecutive_dump_errors = 0
+    saw_busy = False
+    last_was_busy = False
+    idle_confirm_polls = 0
+    appeared_confirm_polls = 0
+    prev_appeared_sig = None
+    last_nodes: List[UiNode] = []
+
+    while True:
+        elapsed = clock_fn() - start_ts
+        if elapsed > timeout and polls > 0:
+            break
+
+        polls += 1
+        try:
+            if prefetched_nodes is not None:
+                nodes = prefetched_nodes
+                prefetched_nodes = None
+            else:
+                nodes = _dump_nodes(adb)
+            consecutive_dump_errors = 0
+            last_nodes = nodes
+        except (AdbError, ValueError) as exc:
+            consecutive_dump_errors += 1
+            last_was_busy = isinstance(exc, AdbError) and exc.code == "UI_DUMP_IDLE_BUSY"
+            if last_was_busy:
+                saw_busy = True
+            else:
+                state = preflight_device_state(adb, wake, sleep_fn)
+                screen_err = _screen_error(state)
+                if screen_err is not None:
+                    return CompletionResult(
+                        ok=False,
+                        status="needs_agent",
+                        reason=screen_err[0],
+                        elapsed_sec=clock_fn() - start_ts,
+                        polls=polls,
+                        message=screen_err[1],
+                        ui_digest=build_ui_digest(last_nodes),
+                        last_nodes=tuple(last_nodes),
+                    )
+            if consecutive_dump_errors >= 4:
+                return CompletionResult(
+                    ok=False,
+                    status="needs_agent",
+                    reason="UI_DUMP_UNAVAILABLE",
+                    elapsed_sec=clock_fn() - start_ts,
+                    polls=polls,
+                    message=f"Repeated uiautomator dump failures ({consecutive_dump_errors}x).",
+                    ui_digest=build_ui_digest(last_nodes),
+                    last_nodes=tuple(last_nodes),
+                )
+            rem = timeout - (clock_fn() - start_ts)
+            if rem <= 0:
+                break
+            sleep_fn(min(poll_interval, rem))
+            continue
+
+        state, expected_pkg, blocker_err = _validate_poll_screen_and_blockers(
+            adb, nodes, polls, state, expected_pkg, profile, wake, sleep_fn, clock_fn, start_ts
+        )
+        if blocker_err is not None:
+            return blocker_err
+
+        busy_ctrl = has_active_busy_control(nodes, profile, expected_pkg=expected_pkg)
+        media_nodes = find_media_image_nodes(nodes, expected_pkg=expected_pkg)
+        cur_media_sig, has_ready_label, cur_tail_texts = _media_snapshot(nodes, expected_pkg=expected_pkg)
+        done_now = count_done_markers(nodes, profile=profile, expected_pkg=expected_pkg)
+        media_changed = bool(media_nodes) and (
+            not baseline_media_sig
+            or cur_media_sig != baseline_media_sig
+            or (bool(cur_tail_texts) and cur_tail_texts != baseline_tail_texts)
+        )
+        already_finished = (
+            has_ready_label
+            and bool(media_nodes)
+            and done_now >= 1
+            and (done_now > baseline_done_count or media_changed)
+        )
+        if busy_ctrl is not None:
+            is_busy = True
+        else:
+            text_busy = _media_busy_reason(nodes, profile, expected_pkg=expected_pkg)
+            is_busy = bool(text_busy) and not already_finished
+        last_was_busy = is_busy
+
+        if is_busy:
+            saw_busy = True
+            idle_confirm_polls = 0
+            appeared_confirm_polls = 0
+            prev_appeared_sig = None
+        else:
+            has_media_evidence = bool(media_nodes) or has_ready_label
+            signal: Optional[str] = None
+
+            if done_now > baseline_done_count and has_media_evidence:
+                signal = "done_marker+media"
+            elif saw_busy and (has_media_evidence or done_now >= 1):
+                idle_confirm_polls += 1
+                if idle_confirm_polls >= 1 or (media_changed and (has_ready_label or done_now >= 1)):
+                    signal = "busy_to_idle+media"
+            elif media_changed and (has_ready_label or done_now >= 1):
+                cur_state_sig = (cur_media_sig, cur_tail_texts, done_now)
+                if prev_appeared_sig == cur_state_sig:
+                    appeared_confirm_polls += 1
+                else:
+                    appeared_confirm_polls = 0
+                    prev_appeared_sig = cur_state_sig
+                if appeared_confirm_polls >= 1:
+                    signal = "media_appeared"
+
+            if signal is not None:
+                final_nodes = list(nodes)
+                if render_settle_sec > 0:
+                    sleep_fn(render_settle_sec)
+                    try:
+                        refreshed = _dump_nodes(adb)
+                        if refreshed:
+                            final_nodes = refreshed
+                    except (AdbError, ValueError):
+                        pass
+                return CompletionResult(
+                    ok=True,
+                    status="completed",
+                    reason="COMPLETED",
+                    completion_signal=signal,
+                    elapsed_sec=clock_fn() - start_ts,
+                    polls=polls,
+                    reply_preview=_build_reply_preview(cur_tail_texts),
+                    reply_texts=tuple(cur_tail_texts),
+                    last_nodes=tuple(final_nodes),
+                )
+
+        rem = timeout - (clock_fn() - start_ts)
+        if rem <= 0:
+            break
+        wait_sec = min(poll_interval, rem)
+        agent, prefetched_nodes = _sleep_or_wait_quiet(agent, wait_sec, sleep_fn, quiet_ms=650)
+
+    return CompletionResult(
+        ok=False,
+        status="timeout",
+        reason="STILL_GENERATING" if last_was_busy else "MEDIA_NOT_READY",
+        elapsed_sec=clock_fn() - start_ts,
+        polls=polls,
         ui_digest=build_ui_digest(last_nodes),
         last_nodes=tuple(last_nodes),
     )

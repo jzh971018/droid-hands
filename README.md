@@ -11,7 +11,7 @@
 
 | 归属 | 负责动作 | 原因 |
 | --- | --- | --- |
-| **Python 代码 (`droid-hands`)** | 1. **Wireless ADB 自动发现与双 transport 去重**：基于 `ro.serialno` 识别同机 `IP:port` / `_adb-tls-connect._tcp` 并强制 `-s <SERIAL>`；macOS 下 `adb mdns services` 缓存为空时自动回退原生 `dns-sd` Bonjour 重连<br>2. **安全中文输入与输入法铁律**：优先使用端侧 `droid-ui-agent.dex` 的 `ACTION_SET_TEXT` 零切输入法直写，不支持时自动回退 `ADBKeyboard` + `ADB_INPUT_B64`，**点完发送立即在 `try ... finally` + 信号拦截中恢复默认输入法**（不等回复结束）<br>3. **零 Token 流式完成检测**：静默首等 + 低频 XML / 端侧事件监听轮询，同时支持底部完成工具栏（`marker+stable`）与长文停在顶部（`text_stable`），过滤多轮历史标记、多段 Prompt 回显、内嵌工具卡与前台漂移/小窗<br>4. **无损纯净截图**：`exec-out screencap -p` / 端侧 `deflate1` 内存直出；通过 `dumpsys input_method` 安全收起遮挡画面的全尺寸软键盘；自动识别底部 `#444444` `ADB Keyboard {ON}` 黑条（`1080×2126` vs 普通页 `1080×2222`）；支持 `--scroll-to-top` 与无惯性跳段多页采集<br>5. **纯净全流程录屏与长回答平滑展示**：支持宿主机 `scrcpy` 实时 H.264 硬件录屏（自动回退手机内置 `/system/bin/screenrecord`），严格在输入法恢复后、点发送前起录（0 软键盘、0 输入法黑条），回答完毕自动平滑零末速滚动浏览至底栏后收尾，并通过 `ffprobe` 校验 MP4 完整性<br>6. **安全与隐私红线拦截**：遇到支付/扣费页、登录/验证码/人机校验、系统或 App 内置相册选择器、通知栏、豆包个人侧边栏时立即中止 | 这些环节高度确定且在 Agent 侧手动轮询会浪费数万 Token。 |
+| **Python 代码 (`droid-hands`)** | 1. **Wireless ADB 自动发现与双 transport 去重**：基于 `ro.serialno` 识别同机 `IP:port` / `_adb-tls-connect._tcp` 并强制 `-s <SERIAL>`；macOS 下 `adb mdns services` 缓存为空时自动回退原生 `dns-sd` Bonjour 重连<br>2. **端侧 `droid-ui-agent.dex` (v2) 常驻守护与零切输入法**：支持持久守护复用与 `dex_sha` 校验、原生 `isShowingHintText()` 精准空输入判断、`ACTION_SET_TEXT` 零切输入法直写（不支持时回退 `ADBKeyboard` 并强制在 `try ... finally` 与信号拦截中恢复默认输入法）<br>3. **零 Token 流式与生图完成检测**：静默首等 + 低频事件/节点轮询，同时支持文本底栏完成 (`wait`) 与图片创作生成/渲染完成态 (`wait --media`)，过滤多轮历史标记、长 Prompt 回显、内嵌工具卡与前台漂移/小窗<br>4. **安全传图、无损纯净截图与大图提取**：`attach_image_session` 通过系统 `MediaStore + ACTION_SEND` 精准传入单张底图（永不打开系统相册）并自动清理；`capture_clean` 自动收起软键盘/裁剪黑条；`scroll_composer_to_top` / `frame_long_prompt_sent_bubble` 自动对齐超长 Prompt 首行；`capture_image_result` 支持全屏预览截图及原图无水印提取<br>5. **纯净全流程录屏与长回答平滑展示**：支持宿主机 `scrcpy` 实时 H.264 硬件录屏（自动回退手机内置 `/system/bin/screenrecord`），严格在输入法恢复后、点发送前起录（0 软键盘、0 输入法黑条），回答完毕自动平滑零末速滚动浏览至底栏后收尾，并通过 `ffprobe` 校验 MP4 完整性<br>6. **安全与隐私红线拦截**：遇到支付/扣费页、生成额度/会员墙 (`QUOTA_OR_MEMBERSHIP_REQUIRED`)、登录/验证码/人机校验、系统或 App 内置相册选择器、通知栏、豆包个人侧边栏时立即中止 | 这些环节高度确定且在 Agent 侧手动轮询会浪费数万 Token。 |
 | **Agent 动态决策** | 1. 组合唤醒、拉起 App、处理开屏广告/更新弹窗/系统权限框<br>2. 开启新对话、清理残留草稿、关闭侧边栏<br>3. 切换模式与面板（如千问 `快速` / `AI生图` / `PPT创作`、DeepSeek `深度思考`、Kimi `快速`）<br>4. 收到退出码 `2`（`needs_agent` / `timeout`）或 `3`（`blocked`）时，基于返回的约 25 节点精简 `ui_digest`（省 ~90% Token）与 `readiness` 调整后重试 | 高变动、多分支的 UI 导航交给 Agent 动态适应；代码绝不盲点兜底坐标。 |
 
 ---
@@ -71,8 +71,12 @@ droid-hands inspect --wake
 # 仅输入文本并校验落地（不点发送，适合 AI 生图等需先选模型的面板）
 droid-hands send --app qwen --prompt "极简纯白底黑线涂色线稿" --no-click-send
 
-# 独立执行零 Token 流式完成等待
+# 独立执行零 Token 流式完成等待（加 --media 等待图片生成并渲染完成）
 droid-hands wait --app qwen --initial-sleep 15 --poll-interval 4.5 --timeout 90
+droid-hands wait --app qwen --media --timeout 120
+
+# 提取生成大图的全屏纯净预览与无水印原图，并自动返回聊天页
+droid-hands media-capture --app qwen --preview-out ./preview.png --original-out ./orig.png
 
 # 截屏并自动纯净裁剪（或离线裁剪已有截图）
 droid-hands shot --out ./page_clean.png --mode auto
@@ -134,7 +138,7 @@ if not result.ok:
 python3 -m unittest discover -s tests -t . -v
 ```
 
-当前包含 **143 项离线单元测试**，覆盖端侧 `droid-ui-agent.dex` 代理（`UiAutomation` 活树、`OnAccessibilityEvent` 事件等待、`ACTION_SET_TEXT` 零切输入法与自动回退、`deflate1` 零误差截屏与 CRC32 去重、`InputManager` 零末速拖拽、断链 3s 搜狗自愈看门狗）、纯净录屏与长回答平滑滚到底部（`ScrcpyRecorder` / `ScreenRecorder` / `AutoRecorder`、`ffprobe` 校验、`auto_chat --record-out` 与 `record` 子命令）、本地 ADB `127.0.0.1:5037` 持久 Socket 通信与 Bonjour 重连、批次级输入法异常/信号强制恢复、`am start` 缓存拉起、控件匹配与安全拦截、自适应早探流式完成检测、异步无损 `compress_level=6` 多页裁剪及全量 CLI 子命令。
+当前包含 **161 项离线单元测试**（含 1 项依赖本机 `ffprobe` 的可选校验），覆盖端侧 `droid-ui-agent.dex` (v2) 常驻代理（`UiAutomation` 活树、`OnAccessibilityEvent` 事件等待、`isShowingHintText` 占位态、`ACTION_SET_TEXT` 零切输入法与自动回退、`deflate1` 零误差截屏与 CRC32 去重、`InputManager` 零末速拖拽、断链 3s 搜狗自愈看门狗）、安全 `MediaStore` 底图传入 (`attach_image_session`)、生图完成检测 (`wait_for_media_completion`)、超长 Prompt 首行对齐 (`scroll_composer_to_top` / `frame_long_prompt_sent_bubble`)、全屏大图预览与原图拉取 (`capture_image_result`)、额度/会员墙识别、纯净录屏与长回答平滑滚到底部（`ScrcpyRecorder` / `ScreenRecorder` / `AutoRecorder`、`ffprobe` 校验）、本地 ADB `127.0.0.1:5037` 持久 Socket 通信与 Bonjour 重连、批次级输入法异常/信号强制恢复、及全量 CLI 子命令。
 
 ---
 

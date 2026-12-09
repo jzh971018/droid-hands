@@ -53,10 +53,12 @@ import java.util.zip.Deflater;
  * Responses are one JSON line, optionally followed by raw binary bytes when "bytes" > 0.
  */
 public final class DroidUiAgent {
-    private static final int PROTOCOL_VERSION = 1;
+    private static final int PROTOCOL_VERSION = 2;
     private static final int FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES = 0x1;
 
     private final String socketName;
+    private final long idleTimeoutMs;
+    private final String dexSha;
     private final long startMs = SystemClock.uptimeMillis();
     private final AtomicBoolean running = new AtomicBoolean(true);
 
@@ -91,13 +93,24 @@ public final class DroidUiAgent {
         String sockName = (args != null && args.length > 0 && !args[0].isEmpty())
                 ? args[0]
                 : "droid_ui_agent";
-        DroidUiAgent agent = new DroidUiAgent(sockName);
+        long idleTimeoutMs = 0L;
+        if (args != null && args.length > 1 && !args[1].isEmpty()) {
+            try {
+                idleTimeoutMs = Long.parseLong(args[1]);
+            } catch (NumberFormatException ignored) {
+                idleTimeoutMs = 0L;
+            }
+        }
+        String dexSha = (args != null && args.length > 2 && args[2] != null) ? args[2] : "";
+        DroidUiAgent agent = new DroidUiAgent(sockName, idleTimeoutMs, dexSha);
         int code = agent.run();
         System.exit(code);
     }
 
-    private DroidUiAgent(String socketName) {
+    private DroidUiAgent(String socketName, long idleTimeoutMs, String dexSha) {
         this.socketName = socketName;
+        this.idleTimeoutMs = Math.max(0L, idleTimeoutMs);
+        this.dexSha = dexSha != null ? dexSha : "";
     }
 
     private int run() {
@@ -253,10 +266,24 @@ public final class DroidUiAgent {
                     } catch (InterruptedException e) {
                         break;
                     }
+                    long now = SystemClock.uptimeMillis();
+                    if (idleTimeoutMs > 0 && !watchdogArmed.get() && !clientConnected.get()) {
+                        long idleSince = clientDisconnectMs.get() > 0 ? clientDisconnectMs.get() : startMs;
+                        if ((now - idleSince) >= idleTimeoutMs) {
+                            running.set(false);
+                            LocalServerSocket ss = serverSocket;
+                            if (ss != null) {
+                                try {
+                                    ss.close();
+                                } catch (IOException ignored) {
+                                }
+                            }
+                            break;
+                        }
+                    }
                     if (!watchdogArmed.get()) {
                         continue;
                     }
-                    long now = SystemClock.uptimeMillis();
                     long timeout = watchdogTimeoutMs.get();
                     boolean disconnectedTooLong = !clientConnected.get()
                             && clientDisconnectMs.get() > 0
@@ -399,6 +426,8 @@ public final class DroidUiAgent {
         r.put("ok", true);
         r.put("version", PROTOCOL_VERSION);
         r.put("sdk", Build.VERSION.SDK_INT);
+        r.put("dex_sha", dexSha);
+        r.put("idle_timeout_ms", idleTimeoutMs);
         r.put("uptime_ms", now - startMs);
         r.put("event_seq", eventSeq);
         r.put("last_event_age_ms", Math.max(0L, now - lastEventMs));
@@ -569,6 +598,9 @@ public final class DroidUiAgent {
         if (node.isSelected()) flags |= 32;
         if (node.isChecked()) flags |= 64;
         if (node.isEditable()) flags |= 128;
+        if (Build.VERSION.SDK_INT >= 26 && node.isShowingHintText()) {
+            flags |= 256;
+        }
 
         JSONArray item = new JSONArray();
         item.put(node.getClassName() != null ? node.getClassName().toString() : "");
