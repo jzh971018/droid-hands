@@ -35,6 +35,15 @@ MEDIA_BUSY_SUBSTRINGS: Tuple[str, ...] = (
     "正在创作",
     "思考中",
 )
+MEDIA_FAILURE_SUBSTRINGS: Tuple[str, ...] = (
+    "生成失败，请稍后重试",
+    "当前内容无法生成",
+    "内容无法生成",
+    "图片生成失败",
+    "绘制失败",
+    "无法生成图片",
+    "生成失败",
+)
 MEDIA_READY_LABELS = frozenset({
     "变高清",
     "局部改图",
@@ -325,6 +334,9 @@ def _is_busy_status_badge(text: str, profile: AppProfile) -> Optional[str]:
         return None
     if "，" in s and not _BUSY_BADGE_ALLOWED_COMMA_RE.search(s):
         return None
+    pill = s.rstrip(" >›»·.…")
+    if pill and pill in getattr(profile, "tool_busy_pills", ()):
+        return pill
     for sub in profile.busy_text_substrings:
         if sub in s:
             return sub
@@ -901,6 +913,126 @@ def _media_busy_reason(
     return None
 
 
+def _collect_media_failure_hits(
+    nodes: Sequence[UiNode],
+    *,
+    expected_pkg: Optional[str] = None,
+    prompt_norm: str = "",
+) -> List[str]:
+    hits: List[str] = []
+    for n in nodes or ():
+        if not n.is_visible or not _node_allowed_for_chat(n, expected_pkg):
+            continue
+        if n.y1 < 200 or n.y2 > 1980 or "EditText" in (n.cls or ""):
+            continue
+        raw = (n.text or "").strip()
+        if not raw or len(raw) > 64 or "\n" in raw:
+            continue
+        if prompt_norm and _norm_text(raw) in prompt_norm:
+            continue
+        for sub in MEDIA_FAILURE_SUBSTRINGS:
+            if sub in raw:
+                hits.append(raw)
+                break
+    return hits
+
+
+def detect_media_failure(
+    nodes: Sequence[UiNode],
+    *,
+    expected_pkg: Optional[str] = None,
+    prompt: Optional[str] = None,
+    baseline_nodes: Sequence[UiNode] = (),
+) -> Optional[str]:
+    """
+    Detect an in-chat image generation failure placeholder or safety refusal
+    (e.g. `生成失败，请稍后重试`, `当前内容无法生成，请修改后重试`), subtracting any
+    stale failure cards already present in `baseline_nodes`.
+    """
+    prompt_norm = _norm_text(prompt or "")
+    cur_hits = _collect_media_failure_hits(nodes, expected_pkg=expected_pkg, prompt_norm=prompt_norm)
+    if not cur_hits:
+        return None
+    if baseline_nodes:
+        base_counts = Counter(
+            _collect_media_failure_hits(baseline_nodes, expected_pkg=expected_pkg, prompt_norm=prompt_norm)
+        )
+        novel_hits: List[str] = []
+        for h in cur_hits:
+            if base_counts[h] > 0:
+                base_counts[h] -= 1
+            else:
+                novel_hits.append(h)
+        cur_hits = novel_hits
+    return cur_hits[-1] if cur_hits else None
+
+
+def _probe_media_below_fold(
+    adb: AdbClient,
+    *,
+    expected_pkg: Optional[str],
+    profile: AppProfile,
+    prompt: Optional[str],
+    baseline_nodes: Sequence[UiNode],
+    baseline_media_sig: Tuple[Tuple[str, Tuple[int, int, int, int]], ...],
+    baseline_tail_texts: Tuple[str, ...],
+    baseline_done_count: int,
+    sleep_fn: Callable[[float], None],
+) -> Tuple[str, Optional[str], List[UiNode]]:
+    """
+    Scroll down once to uncover a generated image or action toolbar pushed below the fold
+    by a long prompt bubble. Returns `(status, detail, scrolled_nodes)` where `status` is
+    one of `"ready"`, `"failed"`, `"busy"`, or `"none"`.
+    """
+    swipe_fn = getattr(adb, "swipe", None)
+    if not callable(swipe_fn):
+        return "none", None, []
+    try:
+        swipe_fn(540, 1700, 540, 620, duration_ms=420)
+        sleep_fn(0.5)
+        scrolled_nodes = _dump_nodes(adb)
+    except (AdbError, ValueError):
+        return "none", None, []
+    if not scrolled_nodes:
+        return "none", None, []
+
+    busy_ctrl = has_active_busy_control(scrolled_nodes, profile, expected_pkg=expected_pkg)
+    media_nodes = find_media_image_nodes(scrolled_nodes, expected_pkg=expected_pkg)
+    cur_media_sig, has_ready_label, cur_tail_texts = _media_snapshot(scrolled_nodes, expected_pkg=expected_pkg)
+    done_now = count_done_markers(scrolled_nodes, profile=profile, expected_pkg=expected_pkg)
+    media_changed = bool(media_nodes) and (
+        not baseline_media_sig
+        or cur_media_sig != baseline_media_sig
+        or (bool(cur_tail_texts) and cur_tail_texts != baseline_tail_texts)
+    )
+    already_finished = (
+        has_ready_label
+        and bool(media_nodes)
+        and done_now >= 1
+        and (done_now > baseline_done_count or media_changed)
+    )
+    if busy_ctrl is not None or (_media_busy_reason(scrolled_nodes, profile, expected_pkg=expected_pkg) and not already_finished):
+        return "busy", None, scrolled_nodes
+
+    fail_text = detect_media_failure(
+        scrolled_nodes,
+        expected_pkg=expected_pkg,
+        prompt=prompt,
+        baseline_nodes=baseline_nodes,
+    )
+    if fail_text and not (has_ready_label and bool(media_nodes)):
+        return "failed", fail_text, scrolled_nodes
+
+    has_media_evidence = bool(media_nodes) or has_ready_label
+    if has_media_evidence and (
+        has_ready_label
+        or done_now > baseline_done_count
+        or (done_now >= 1 and media_changed)
+    ):
+        return "ready", "scroll_probe+media", scrolled_nodes
+    return "none", None, scrolled_nodes
+
+
 def _preflight_completion_wait(
     adb: AdbClient,
     profile: AppProfile,
@@ -1344,6 +1476,7 @@ def wait_for_media_completion(
     initial_sleep: float = 4.0,
     poll_interval: float = 2.5,
     render_settle_sec: float = 2.5,
+    scroll_probe_on_idle: bool = True,
     foreground_pkg: Optional[str] = None,
     wake: bool = False,
     sleep_fn: Callable[[float], None] = time.sleep,
@@ -1393,6 +1526,9 @@ def wait_for_media_completion(
     last_was_busy = False
     idle_confirm_polls = 0
     appeared_confirm_polls = 0
+    no_media_idle_polls = 0
+    scroll_probes_used = 0
+    last_probe_ts = start_ts - 999.0
     prev_appeared_sig = None
     last_nodes: List[UiNode] = []
 
@@ -1478,8 +1614,28 @@ def wait_for_media_completion(
             saw_busy = True
             idle_confirm_polls = 0
             appeared_confirm_polls = 0
+            no_media_idle_polls = 0
             prev_appeared_sig = None
         else:
+            fail_text = detect_media_failure(
+                nodes,
+                expected_pkg=expected_pkg,
+                prompt=prompt,
+                baseline_nodes=baseline_nodes,
+            )
+            if fail_text and not (has_ready_label and bool(media_nodes)):
+                return CompletionResult(
+                    ok=False,
+                    status="failed",
+                    reason="MEDIA_GENERATION_FAILED",
+                    elapsed_sec=clock_fn() - start_ts,
+                    polls=polls,
+                    message=f"Media generation failed in app UI: {fail_text}",
+                    reply_preview=fail_text,
+                    ui_digest=build_ui_digest(nodes),
+                    last_nodes=tuple(nodes),
+                )
+
             has_media_evidence = bool(media_nodes) or has_ready_label
             signal: Optional[str] = None
 
@@ -1498,6 +1654,57 @@ def wait_for_media_completion(
                     prev_appeared_sig = cur_state_sig
                 if appeared_confirm_polls >= 1:
                     signal = "media_appeared"
+
+            if signal is None and not has_media_evidence and done_now <= baseline_done_count:
+                no_media_idle_polls += 1
+                now_ts = clock_fn()
+                elapsed_now = now_ts - start_ts
+                should_probe = (
+                    scroll_probe_on_idle
+                    and scroll_probes_used < 2
+                    and (
+                        (saw_busy and no_media_idle_polls >= 2)
+                        or (elapsed_now >= min(timeout * 0.45, 55.0) and (now_ts - last_probe_ts) >= 20.0)
+                    )
+                )
+                if should_probe:
+                    scroll_probes_used += 1
+                    last_probe_ts = now_ts
+                    probe_status, probe_detail, scrolled_nodes = _probe_media_below_fold(
+                        adb,
+                        expected_pkg=expected_pkg,
+                        profile=profile,
+                        prompt=prompt,
+                        baseline_nodes=baseline_nodes,
+                        baseline_media_sig=baseline_media_sig,
+                        baseline_tail_texts=baseline_tail_texts,
+                        baseline_done_count=baseline_done_count,
+                        sleep_fn=sleep_fn,
+                    )
+                    if scrolled_nodes:
+                        last_nodes = scrolled_nodes
+                    if probe_status == "failed":
+                        return CompletionResult(
+                            ok=False,
+                            status="failed",
+                            reason="MEDIA_GENERATION_FAILED",
+                            elapsed_sec=clock_fn() - start_ts,
+                            polls=polls,
+                            message=f"Media generation failed in app UI: {probe_detail}",
+                            reply_preview=probe_detail or "",
+                            ui_digest=build_ui_digest(scrolled_nodes),
+                            last_nodes=tuple(scrolled_nodes),
+                        )
+                    if probe_status == "busy":
+                        saw_busy = True
+                        last_was_busy = True
+                        no_media_idle_polls = 0
+                    elif probe_status == "ready":
+                        nodes = scrolled_nodes
+                        _, _, cur_tail_texts = _media_snapshot(scrolled_nodes, expected_pkg=expected_pkg)
+                        signal = probe_detail or "scroll_probe+media"
+            else:
+                no_media_idle_polls = 0
 
             if signal is not None:
                 final_nodes = list(nodes)
@@ -1526,6 +1733,48 @@ def wait_for_media_completion(
             break
         wait_sec = min(poll_interval, rem)
         agent, prefetched_nodes = _sleep_or_wait_quiet(agent, wait_sec, sleep_fn, quiet_ms=650)
+
+    if scroll_probe_on_idle and not last_was_busy:
+        probe_status, probe_detail, scrolled_nodes = _probe_media_below_fold(
+            adb,
+            expected_pkg=expected_pkg,
+            profile=profile,
+            prompt=prompt,
+            baseline_nodes=baseline_nodes,
+            baseline_media_sig=baseline_media_sig,
+            baseline_tail_texts=baseline_tail_texts,
+            baseline_done_count=baseline_done_count,
+            sleep_fn=sleep_fn,
+        )
+        if scrolled_nodes:
+            last_nodes = scrolled_nodes
+        if probe_status == "ready":
+            _, _, cur_tail_texts = _media_snapshot(scrolled_nodes, expected_pkg=expected_pkg)
+            return CompletionResult(
+                ok=True,
+                status="completed",
+                reason="COMPLETED",
+                completion_signal=probe_detail or "scroll_probe+media",
+                elapsed_sec=clock_fn() - start_ts,
+                polls=polls,
+                reply_preview=_build_reply_preview(cur_tail_texts),
+                reply_texts=tuple(cur_tail_texts),
+                last_nodes=tuple(scrolled_nodes),
+            )
+        if probe_status == "failed":
+            return CompletionResult(
+                ok=False,
+                status="failed",
+                reason="MEDIA_GENERATION_FAILED",
+                elapsed_sec=clock_fn() - start_ts,
+                polls=polls,
+                message=f"Media generation failed in app UI: {probe_detail}",
+                reply_preview=probe_detail or "",
+                ui_digest=build_ui_digest(scrolled_nodes),
+                last_nodes=tuple(scrolled_nodes),
+            )
+        if probe_status == "busy":
+            last_was_busy = True
 
     return CompletionResult(
         ok=False,

@@ -179,6 +179,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_media.add_argument("--original-out", default=None, help="Output path to tap Save and pull watermark-free original image.")
     p_media.add_argument("--app", default="auto", choices=["auto", *PROFILES_BY_NAME.keys()], help="Target app profile.")
     p_media.add_argument("--keep-remote", action="store_true", help="Keep the saved image copy on Android /sdcard after pulling.")
+    p_media.add_argument("--keep-watermark", action="store_true", help="Do not toggle watermark-removal switches in the app save sheet.")
     p_media.add_argument("--wake", action="store_true", help="Wake asleep screen before capturing.")
 
     return parser
@@ -434,6 +435,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     profile=profile,
                     expected_pkg=profile.package or state.foreground_package,
                     remove_remote_saved=not args.keep_remote,
+                    enable_watermark_removal=not args.keep_watermark,
                 )
                 return _emit_json({"serial": adb.serial, "app": profile.name, **res.to_dict()}, exit_code=0)
 

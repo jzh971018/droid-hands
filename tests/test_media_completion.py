@@ -188,6 +188,135 @@ class MediaCompletionTests(unittest.TestCase):
         self.assertTrue(args.media)
         self.assertEqual(args.timeout, 90.0)
 
+    def test_media_failure_card_and_safety_refusal_abort_immediately(self) -> None:
+        clock = FakeClock()
+        baseline_nodes = [
+            _qnode(text="生成失败，请稍后重试", bounds=(180, 320, 620, 380)),
+            _qnode(cls="android.widget.EditText", text="", bounds=(33, 2000, 1036, 2120)),
+        ]
+        # Turn 2 has a NEW failure card in addition to baseline's stale one -> instant MEDIA_GENERATION_FAILED
+        fail_nodes = [
+            _qnode(text="生成失败，请稍后重试", bounds=(180, 320, 620, 380)),
+            _qnode(text="当前内容无法生成，请修改后重试", bounds=(80, 900, 820, 960)),
+            _qnode(desc="重新生成回答", bounds=(347, 1811, 435, 1899), clickable=True),
+        ]
+        adb = FakeMediaAdb([fail_nodes])
+        res = wait_for_media_completion(
+            adb,  # type: ignore[arg-type]
+            QWEN_PROFILE,
+            prompt="帮我生成一张美甲图",
+            baseline_nodes=baseline_nodes,
+            baseline_done_count=0,
+            timeout=90.0,
+            initial_sleep=1.0,
+            poll_interval=2.0,
+            render_settle_sec=0.0,
+            sleep_fn=clock.sleep,
+            clock_fn=clock,
+        )
+        self.assertFalse(res.ok)
+        self.assertEqual(res.status, "failed")
+        self.assertEqual(res.reason, "MEDIA_GENERATION_FAILED")
+        self.assertIn("当前内容无法生成", res.reply_preview)
+        self.assertEqual(res.polls, 1)
+
+    def test_stale_baseline_failure_card_does_not_abort_new_turn(self) -> None:
+        clock = FakeClock()
+        baseline_nodes = [
+            _qnode(text="生成失败，请稍后重试", bounds=(180, 320, 620, 380)),
+        ]
+        turn2_ready = [
+            _qnode(text="生成失败，请稍后重试", bounds=(180, 320, 620, 380)),
+            _qnode(cls="android.widget.ImageView", bounds=(72, 650, 774, 1550), clickable=True),
+            _qnode(text="变高清", bounds=(261, 1480, 360, 1520)),
+            _qnode(desc="重新生成回答", bounds=(347, 1811, 435, 1899), clickable=True),
+        ]
+        adb = FakeMediaAdb([turn2_ready, turn2_ready])
+        res = wait_for_media_completion(
+            adb,  # type: ignore[arg-type]
+            QWEN_PROFILE,
+            prompt="重新画一张",
+            baseline_nodes=baseline_nodes,
+            baseline_done_count=0,
+            timeout=30.0,
+            initial_sleep=1.0,
+            poll_interval=2.0,
+            render_settle_sec=0.0,
+            sleep_fn=clock.sleep,
+            clock_fn=clock,
+        )
+        self.assertTrue(res.ok, res.message)
+        self.assertEqual(res.completion_signal, "done_marker+media")
+
+    def test_below_the_fold_scroll_probe_discovers_finished_image_and_failure(self) -> None:
+        class FakeScrollableMediaAdb(FakeMediaAdb):
+            def __init__(self, initial_nodes, scrolled_nodes):
+                super().__init__([initial_nodes] * 20)
+                self.scrolled = False
+                self.swipes = []
+                self.scrolled_nodes = scrolled_nodes
+
+            def swipe(self, *args, **kwargs):
+                self.swipes.append(args)
+                self.scrolled = True
+
+            def dump_ui_nodes(self):
+                if self.scrolled:
+                    return list(self.scrolled_nodes)
+                return super().dump_ui_nodes()
+
+        long_prompt_only = [
+            _qnode(text="很长的冬日穿搭平拍提示词占据了整个首屏", bounds=(172, 260, 1047, 1620)),
+            _qnode(text="没问题，这就为您打造一组冬日穿搭大片！", bounds=(33, 1660, 1047, 1820)),
+        ]
+        revealed_image = [
+            _qnode(cls="android.widget.ImageView", bounds=(72, 471, 774, 1407), clickable=True),
+            _qnode(text="变高清", bounds=(261, 1332, 360, 1371)),
+            _qnode(desc="重新生成回答", bounds=(347, 1811, 435, 1899), clickable=True),
+        ]
+        clock1 = FakeClock()
+        adb1 = FakeScrollableMediaAdb(long_prompt_only, revealed_image)
+        res1 = wait_for_media_completion(
+            adb1,  # type: ignore[arg-type]
+            QWEN_PROFILE,
+            prompt="很长的冬日穿搭平拍提示词占据了整个首屏",
+            baseline_nodes=[],
+            baseline_done_count=0,
+            timeout=20.0,
+            initial_sleep=2.0,
+            poll_interval=4.0,
+            render_settle_sec=0.0,
+            sleep_fn=clock1.sleep,
+            clock_fn=clock1,
+        )
+        self.assertTrue(res1.ok, res1.message)
+        self.assertEqual(res1.completion_signal, "scroll_probe+media")
+        self.assertGreaterEqual(len(adb1.swipes), 1)
+
+        # Also verify scroll probe uncovering a hidden below-the-fold failure card
+        revealed_fail = [
+            _qnode(text="生成失败，请稍后重试", bounds=(200, 1100, 700, 1160)),
+            _qnode(desc="重新生成回答", bounds=(347, 1811, 435, 1899), clickable=True),
+        ]
+        clock2 = FakeClock()
+        adb2 = FakeScrollableMediaAdb(long_prompt_only, revealed_fail)
+        res2 = wait_for_media_completion(
+            adb2,  # type: ignore[arg-type]
+            QWEN_PROFILE,
+            prompt="很长的冬日穿搭平拍提示词占据了整个首屏",
+            baseline_nodes=[],
+            baseline_done_count=0,
+            timeout=12.0,
+            initial_sleep=2.0,
+            poll_interval=4.0,
+            render_settle_sec=0.0,
+            sleep_fn=clock2.sleep,
+            clock_fn=clock2,
+        )
+        self.assertFalse(res2.ok)
+        self.assertEqual(res2.reason, "MEDIA_GENERATION_FAILED")
+        self.assertGreaterEqual(len(adb2.swipes), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

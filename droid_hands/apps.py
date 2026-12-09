@@ -61,6 +61,24 @@ class AppProfile:
     initial_sleep: float = 15.0
     poll_interval: float = 4.5
     timeout: float = 90.0
+    tool_busy_pills: Tuple[str, ...] = (
+        "分析任务",
+        "执行代码",
+        "生成文档",
+        "生成文件",
+        "规划任务",
+        "调用工具",
+    )
+
+
+COMMON_TOOL_BUSY_PILLS: Tuple[str, ...] = (
+    "分析任务",
+    "执行代码",
+    "生成文档",
+    "生成文件",
+    "规划任务",
+    "调用工具",
+)
 
 
 COMMON_BUSY_DESCS: Tuple[str, ...] = (
@@ -80,6 +98,9 @@ COMMON_BUSY_SUBSTRINGS: Tuple[str, ...] = (
     "搜索中",
     "正在联网搜索",
     "正在生成",
+    "正在分析",
+    "生成文档中",
+    "生成文件中",
     "执行脚本中",
     "执行代码中",
     "正在执行",

@@ -15,7 +15,7 @@ from PIL import Image
 
 from .adb import AdbClient, AdbError, dump_ui_nodes
 from .apps import GENERIC_PROFILE, AppProfile, resolve_profile
-from .completion import find_media_image_nodes
+from .completion import MEDIA_READY_LABELS, detect_media_failure, find_media_image_nodes
 from .screenshot import capture_clean
 from .xml_ui import UiNode, detect_safety_or_blocker, find_input_target
 
@@ -45,6 +45,9 @@ LIGHTBOX_SAVE_LABELS = ("保存原图", "无水印下载", "去水印下载", "�
 LIGHTBOX_ALLOW_CONFIRM_LABELS = frozenset({
     "保存到相册", "保存至相册", "允许", "仅在使用中允许", "始终允许", "无水印保存", "保存原图", "下载原图",
 })
+WATERMARK_SWITCH_KEYWORDS: Tuple[str, ...] = ("去除AI生成水印", "去除千问品牌水印")
+WATERMARK_NOTICE_CONFIRM_LABELS = frozenset({"确认", "我知道了", "同意并确认"})
+WATERMARK_NOTICE_TITLE_KEYWORDS: Tuple[str, ...] = ("水印设置", "AI生成水印", "去水印")
 CHAT_HEADER_NEW_CHAT_DESCS = frozenset({"新建对话", "开启新对话", "创建新对话", "新对话", "New chat"})
 
 
@@ -232,6 +235,77 @@ def _find_lightbox_save_button(nodes: Sequence[UiNode]) -> Optional[UiNode]:
     return candidates[0][1]
 
 
+def enable_save_sheet_watermark_switches(
+    adb: AdbClient,
+    nodes: Sequence[UiNode],
+    *,
+    expected_pkg: Optional[str] = None,
+    switch_keywords: Sequence[str] = WATERMARK_SWITCH_KEYWORDS,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> Tuple[List[UiNode], List[str]]:
+    """
+    Enable unchecked watermark-removal `Switch` controls inside an app's save sheet
+    (e.g. Qwen's `去除AI生成水印` and `去除千问品牌水印`) one at a time, automatically
+    confirming one-time legal-notice modals (e.g. `AI生成水印设置` -> `确认`) and backing
+    out gracefully if a member-only toggle opens a membership upsell sheet.
+    """
+    latest_nodes = list(nodes)
+    toggled: List[str] = []
+
+    for idx, kw in enumerate(switch_keywords):
+        cur_nodes = latest_nodes if idx == 0 else dump_ui_nodes(adb)
+        sw = next(
+            (
+                n
+                for n in cur_nodes
+                if getattr(n, "is_visible", True)
+                and "Switch" in (getattr(n, "cls", "") or "")
+                and kw in ((getattr(n, "desc", "") or "") + (getattr(n, "text", "") or ""))
+            ),
+            None,
+        )
+        if sw is None or getattr(sw, "checked", False):
+            latest_nodes = cur_nodes
+            continue
+
+        adb.tap(*sw.center)
+        sleep_fn(0.7)
+        after_nodes = dump_ui_nodes(adb)
+
+        has_notice_title = any(
+            getattr(n, "is_visible", True)
+            and any(tk in ((getattr(n, "text", "") or "") + (getattr(n, "desc", "") or "")) for tk in WATERMARK_NOTICE_TITLE_KEYWORDS)
+            and "Switch" not in (getattr(n, "cls", "") or "")
+            for n in after_nodes
+        )
+        if has_notice_title:
+            confirm_btn = next(
+                (
+                    n
+                    for n in after_nodes
+                    if getattr(n, "is_visible", True)
+                    and getattr(n, "clickable", False)
+                    and ((getattr(n, "text", "") or getattr(n, "desc", "") or "").strip() in WATERMARK_NOTICE_CONFIRM_LABELS)
+                ),
+                None,
+            )
+            if confirm_btn is not None:
+                adb.tap(*confirm_btn.center)
+                sleep_fn(0.7)
+                after_nodes = dump_ui_nodes(adb)
+
+        blocker = detect_safety_or_blocker(after_nodes, foreground_pkg=expected_pkg, check_privacy=False)
+        if blocker is not None and blocker.reason in ("PAYMENT_BLOCKED", "QUOTA_OR_MEMBERSHIP_REQUIRED"):
+            adb.keyevent("KEYCODE_BACK")
+            sleep_fn(0.7)
+            after_nodes = dump_ui_nodes(adb)
+
+        latest_nodes = after_nodes
+        toggled.append(kw)
+
+    return latest_nodes, toggled
+
+
 def capture_image_result(
     adb: AdbClient,
     *,
@@ -241,6 +315,7 @@ def capture_image_result(
     profile: Optional[AppProfile] = None,
     expected_pkg: Optional[str] = None,
     remove_remote_saved: bool = True,
+    enable_watermark_removal: bool = True,
     save_timeout: float = 10.0,
     sleep_fn: Callable[[float], None] = time.sleep,
     clock_fn: Callable[[], float] = time.monotonic,
@@ -255,6 +330,22 @@ def capture_image_result(
 
     pkg = expected_pkg or (profile.package if profile is not None else None)
     cur_nodes = list(nodes) if nodes else dump_ui_nodes(adb)
+    has_ready_chip = any(
+        getattr(n, "is_visible", True)
+        and (
+            (getattr(n, "text", "") or "").strip() in MEDIA_READY_LABELS
+            or (getattr(n, "desc", "") or "").strip() in MEDIA_READY_LABELS
+        )
+        for n in cur_nodes
+    )
+    fail_text = detect_media_failure(cur_nodes, expected_pkg=pkg)
+    if fail_text and not has_ready_chip:
+        raise AdbError(
+            "MEDIA_GENERATION_FAILED",
+            f"Generated image failed in app UI: {fail_text}",
+            {"matched_text": fail_text},
+        )
+
     media_nodes = find_media_image_nodes(cur_nodes, expected_pkg=pkg)
     if not media_nodes:
         raise AdbError("MEDIA_IMAGE_NOT_FOUND", "No generated image container found in current viewport.")
@@ -296,6 +387,7 @@ def capture_image_result(
             deadline = clock_fn() + max(1.0, float(save_timeout))
             new_remote: Optional[str] = None
             tapped_confirm = False
+            switches_handled = False
             while True:
                 sleep_fn(0.8)
                 after_files = _list_recent_device_images(adb)
@@ -307,6 +399,21 @@ def capture_image_result(
                 blocker = detect_safety_or_blocker(post_nodes, foreground_pkg=pkg, check_privacy=False)
                 if blocker is not None and blocker.reason in ("PAYMENT_BLOCKED", "QUOTA_OR_MEMBERSHIP_REQUIRED"):
                     raise AdbError(blocker.reason, blocker.message, {"matched_text": blocker.matched_text})
+                if enable_watermark_removal and not switches_handled:
+                    has_wm_switch = any(
+                        getattr(n, "is_visible", True)
+                        and "Switch" in (getattr(n, "cls", "") or "")
+                        and any(kw in ((getattr(n, "desc", "") or "") + (getattr(n, "text", "") or "")) for kw in WATERMARK_SWITCH_KEYWORDS)
+                        for n in post_nodes
+                    )
+                    if has_wm_switch:
+                        post_nodes, _ = enable_save_sheet_watermark_switches(
+                            adb,
+                            post_nodes,
+                            expected_pkg=pkg,
+                            sleep_fn=sleep_fn,
+                        )
+                        switches_handled = True
                 if not tapped_confirm:
                     for n in post_nodes:
                         if not getattr(n, "is_visible", True):
@@ -331,8 +438,13 @@ def capture_image_result(
             try:
                 adb.run("pull", new_remote, str(part), timeout=60)
                 with Image.open(part) as im:
-                    im.verify()
-                os.replace(part, out_orig)
+                    src_fmt = (im.format or "").upper()
+                    if out_orig.suffix.lower() == ".png" and src_fmt != "PNG":
+                        im.load()
+                        im.convert("RGB").save(out_orig, format="PNG", compress_level=6)
+                    else:
+                        im.verify()
+                        os.replace(part, out_orig)
             finally:
                 part.unlink(missing_ok=True)
                 if remove_remote_saved:

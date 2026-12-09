@@ -643,6 +643,53 @@ class TestCompletion(unittest.TestCase):
         self.assertTrue(readiness["ready_to_send"])
         self.assertFalse(readiness["has_conversation"])
 
+    def test_qwen_tool_busy_pills_block_premature_completion_without_heading_false_positive(self) -> None:
+        from droid_hands.completion import _analyze_turn_state
+
+        # Active Qwen Code Interpreter pills (`分析任务 >` / `执行代码 >`) with NO stop button
+        # must keep `is_busy=True` and `has_reply=False` until `重新生成回答` renders.
+        pill_xml = _wrap_xml(
+            '<node class="android.widget.TextView" package="com.aliyun.tongyi" text="帮我整理期末复习卷" bounds="[172,599][1047,900]" />',
+            '<node class="android.widget.TextView" package="com.aliyun.tongyi" text="执行代码 &gt;" bounds="[72,1832][240,1884]" />',
+        )
+        _, novel1, busy1, busy_hit1, has_done1, _, has_reply1 = _analyze_turn_state(
+            parse_ui_nodes(pill_xml), QWEN_PROFILE, prompt="帮我整理期末复习卷", expected_pkg="com.aliyun.tongyi"
+        )
+        self.assertTrue(busy1)
+        self.assertEqual(busy_hit1, "text=执行代码")
+        self.assertFalse(has_done1)
+        self.assertFalse(has_reply1)
+        self.assertEqual(novel1, [])
+
+        # Once the reply finishes (`重新生成回答` rendered), even a collapsed `分析任务` pill does not keep it busy.
+        done_xml = _wrap_xml(
+            '<node class="android.widget.TextView" package="com.aliyun.tongyi" text="帮我整理期末复习卷" bounds="[172,300][1047,500]" />',
+            '<node class="android.widget.TextView" package="com.aliyun.tongyi" text="分析任务" bounds="[72,540][224,592]" />',
+            '<node class="android.widget.TextView" package="com.aliyun.tongyi" text="已生成完整复习卷清样，包含四大板块与参考答案。" bounds="[33,620][1047,900]" />',
+            '<node class="android.widget.FrameLayout" package="com.aliyun.tongyi" content-desc="重新生成回答" clickable="true" bounds="[347,1811][435,1899]" />',
+        )
+        _, novel2, busy2, _, has_done2, _, has_reply2 = _analyze_turn_state(
+            parse_ui_nodes(done_xml), QWEN_PROFILE, prompt="帮我整理期末复习卷", expected_pkg="com.aliyun.tongyi"
+        )
+        self.assertFalse(busy2)
+        self.assertTrue(has_done2)
+        self.assertTrue(has_reply2)
+        self.assertTrue(any("复习卷清样" in t for t in novel2))
+
+        # Markdown headings mentioning `分析任务` or `执行代码` must NEVER false-trigger tool busy!
+        heading_xml = _wrap_xml(
+            '<node class="android.widget.TextView" package="com.aliyun.tongyi" text="给我开发步骤" bounds="[172,300][1047,420]" />',
+            '<node class="android.widget.TextView" package="com.aliyun.tongyi" text="一、分析任务" bounds="[33,500][500,560]" />',
+            '<node class="android.widget.TextView" package="com.aliyun.tongyi" text="1. 执行代码步骤" bounds="[33,600][500,660]" />',
+        )
+        _, novel3, busy3, _, _, _, has_reply3 = _analyze_turn_state(
+            parse_ui_nodes(heading_xml), QWEN_PROFILE, prompt="给我开发步骤", expected_pkg="com.aliyun.tongyi"
+        )
+        self.assertFalse(busy3)
+        self.assertTrue(has_reply3)
+        self.assertIn("一、分析任务", novel3)
+        self.assertIn("1. 执行代码步骤", novel3)
+
 
 if __name__ == "__main__":
     unittest.main()

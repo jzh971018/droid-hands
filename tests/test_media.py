@@ -361,6 +361,191 @@ class MediaModuleTests(unittest.TestCase):
         self.assertEqual(adb.swipes[0], (540, 620, 540, 1480))
         self.assertEqual(framed_nodes[0].y1, 360)
 
+    def test_capture_image_result_handles_watermark_switches_and_notice_modal(self) -> None:
+        buf = io.BytesIO()
+        Image.new("RGB", (600, 800), (240, 220, 210)).save(buf, format="JPEG")
+        jpg_bytes = buf.getvalue()
+
+        class FakeWatermarkSheetAdb:
+            serial = "192.0.2.55:5555"
+            active_agent = None
+
+            def __init__(self) -> None:
+                self.stage = "chat"
+                self.sw_ai = False
+                self.sw_brand = False
+                self.notice_open = False
+                self.saved_remote = False
+                self.taps = []
+
+            def ensure_agent(self):
+                return None
+
+            def tap(self, x, y):
+                self.taps.append((x, y))
+                if self.stage == "chat":
+                    self.stage = "lightbox"
+                elif self.stage == "lightbox" and y >= 2100:
+                    self.stage = "save_sheet"
+                elif self.notice_open and 1500 <= y <= 1700:
+                    self.notice_open = False
+                    self.sw_ai = True
+                elif self.stage == "save_sheet":
+                    if 1730 <= y <= 1810:
+                        self.notice_open = True
+                    elif 1900 <= y <= 1990:
+                        self.sw_brand = True
+                    elif y >= 2050:
+                        self.saved_remote = True
+                        self.stage = "lightbox"
+
+            def keyevent(self, code):
+                if code == "KEYCODE_BACK":
+                    self.stage = "chat"
+
+            def dump_ui_nodes(self):
+                if self.notice_open:
+                    return [
+                        _node(text="AI生成水印设置", bounds=(220, 623, 860, 675)),
+                        _node(text="确认", bounds=(110, 1535, 970, 1673), clickable=True),
+                    ]
+                if self.stage == "save_sheet":
+                    return [
+                        _node(text="保存图片", bounds=(165, 1580, 915, 1632)),
+                        UiNode(
+                            cls="android.widget.Switch",
+                            package="com.aliyun.tongyi",
+                            resource_id="",
+                            text="",
+                            desc="去除AI生成水印",
+                            bounds=(887, 1745, 981, 1800),
+                            clickable=True,
+                            checked=self.sw_ai,
+                        ),
+                        UiNode(
+                            cls="android.widget.Switch",
+                            package="com.aliyun.tongyi",
+                            resource_id="",
+                            text="",
+                            desc="去除千问品牌水印，会员可开启品牌去水印",
+                            bounds=(887, 1921, 981, 1976),
+                            clickable=True,
+                            checked=self.sw_brand,
+                        ),
+                        _node(text="保存到相册", bounds=(55, 2064, 1025, 2202), clickable=True),
+                    ]
+                if self.stage == "lightbox":
+                    return [
+                        _node(text="局部改图", bounds=(940, 620, 1040, 700), clickable=True),
+                        _node(text="保存", bounds=(772, 2142, 1047, 2263), clickable=True),
+                    ]
+                return [_node(cls="android.widget.ImageView", bounds=(72, 500, 820, 1450), clickable=True)]
+
+            def shell(self, cmd, **kwargs):
+                if cmd.startswith("find /sdcard/"):
+                    out = "/sdcard/DCIM/QuarkAI/clean.jpg\n" if self.saved_remote else ""
+                    return SimpleNamespace(returncode=0, stdout=out, stderr="")
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+            def run(self, *args, **kwargs):
+                if args[0] == "pull":
+                    Path(args[2]).write_bytes(jpg_bytes)
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        adb = FakeWatermarkSheetAdb()
+        out_png = self.root / "clean_orig.png"
+        res = capture_image_result(
+            adb,  # type: ignore[arg-type]
+            out_original=out_png,
+            profile=QWEN_PROFILE,
+            sleep_fn=lambda _: None,
+        )
+        self.assertTrue(res.ok)
+        self.assertTrue(adb.sw_ai and adb.sw_brand)
+        self.assertTrue(out_png.is_file())
+        with Image.open(out_png) as im:
+            self.assertEqual(im.format, "PNG")
+            self.assertEqual(im.size, (600, 800))
+
+    def test_watermark_switch_upsell_backs_out_gracefully_and_already_checked_skips(self) -> None:
+        from droid_hands.media import enable_save_sheet_watermark_switches
+
+        # Case 1: Both switches already checked -> 0 taps
+        checked_nodes = [
+            UiNode(cls="android.widget.Switch", package="com.aliyun.tongyi", resource_id="", text="", desc="去除AI生成水印", bounds=(887, 1745, 981, 1800), clickable=True, checked=True),
+            UiNode(cls="android.widget.Switch", package="com.aliyun.tongyi", resource_id="", text="", desc="去除千问品牌水印", bounds=(887, 1921, 981, 1976), clickable=True, checked=True),
+        ]
+
+        class FakeCheckedAdb:
+            active_agent = None
+            taps = []
+            keys = []
+
+            def tap(self, x, y):
+                self.taps.append((x, y))
+
+            def keyevent(self, code):
+                self.keys.append(code)
+
+            def dump_ui_nodes(self):
+                return checked_nodes
+
+        adb_chk = FakeCheckedAdb()
+        _, toggled = enable_save_sheet_watermark_switches(adb_chk, checked_nodes, expected_pkg="com.aliyun.tongyi", sleep_fn=lambda _: None)  # type: ignore[arg-type]
+        self.assertEqual(toggled, [])
+        self.assertEqual(adb_chk.taps, [])
+
+        # Case 2: Non-member tapping brand switch triggers upsell -> backs out via KEYCODE_BACK
+        class FakeNonMemberAdb:
+            active_agent = None
+
+            def __init__(self) -> None:
+                self.upsell = False
+                self.keys = []
+
+            def tap(self, x, y):
+                if 1900 <= y <= 1990:
+                    self.upsell = True
+
+            def keyevent(self, code):
+                self.keys.append(code)
+                if code == "KEYCODE_BACK":
+                    self.upsell = False
+
+            def dump_ui_nodes(self):
+                if self.upsell:
+                    return [_node(text="开通创作会员", bounds=(200, 1200, 880, 1320), clickable=True)]
+                return [
+                    UiNode(cls="android.widget.Switch", package="com.aliyun.tongyi", resource_id="", text="", desc="去除AI生成水印", bounds=(887, 1745, 981, 1800), clickable=True, checked=True),
+                    UiNode(cls="android.widget.Switch", package="com.aliyun.tongyi", resource_id="", text="", desc="去除千问品牌水印", bounds=(887, 1921, 981, 1976), clickable=True, checked=False),
+                    _node(text="保存到相册", bounds=(55, 2064, 1025, 2202), clickable=True),
+                ]
+
+        adb_nm = FakeNonMemberAdb()
+        after_nodes, toggled2 = enable_save_sheet_watermark_switches(adb_nm, adb_nm.dump_ui_nodes(), expected_pkg="com.aliyun.tongyi", sleep_fn=lambda _: None)  # type: ignore[arg-type]
+        self.assertEqual(toggled2, ["去除千问品牌水印"])
+        self.assertEqual(adb_nm.keys, ["KEYCODE_BACK"])
+        self.assertTrue(any(n.text == "保存到相册" for n in after_nodes))
+
+    def test_capture_image_result_aborts_on_failure_placeholder_card(self) -> None:
+        class FakeFailCardAdb:
+            active_agent = None
+
+            def dump_ui_nodes(self):
+                return [
+                    _node(cls="android.widget.ImageView", bounds=(72, 500, 820, 1450), clickable=True),
+                    _node(text="生成失败，请稍后重试", bounds=(200, 950, 700, 1020)),
+                ]
+
+        with self.assertRaises(AdbError) as ctx:
+            capture_image_result(
+                FakeFailCardAdb(),  # type: ignore[arg-type]
+                out_original=self.root / "fail.png",
+                profile=QWEN_PROFILE,
+                sleep_fn=lambda _: None,
+            )
+        self.assertEqual(ctx.exception.code, "MEDIA_GENERATION_FAILED")
+
 
 if __name__ == "__main__":
     unittest.main()
