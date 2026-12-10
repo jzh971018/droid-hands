@@ -865,3 +865,199 @@ def build_ui_digest(nodes: Sequence[UiNode], max_items: int = 28) -> List[Dict[s
     # Sort final digest top-to-bottom for natural reading by an Agent
     items.sort(key=lambda d: (d["bounds"][1], d["bounds"][0]))
     return items
+
+
+LOCATION_PERMISSION_KEYWORDS: Tuple[str, ...] = (
+    "位置信息",
+    "位置权限",
+    "获取位置",
+    "定位权限",
+    "地理定位",
+    "location",
+)
+
+NON_LOCATION_SENSITIVE_PERMISSIONS: Tuple[str, ...] = (
+    "通讯录",
+    "联系人",
+    "相册",
+    "照片",
+    "相机",
+    "摄像头",
+    "麦克风",
+    "录音",
+    "短信",
+    "通话",
+    "电话",
+    "存储",
+    "文件",
+    "日历",
+    "通知",
+    "contacts",
+    "camera",
+    "microphone",
+    "photos",
+    "sms",
+    "phone",
+    "storage",
+)
+
+LOCATION_ALLOW_WHILE_USING_LABELS: Tuple[str, ...] = (
+    "仅在使用中允许",
+    "使用应用时允许",
+    "仅使用期间允许",
+    "在使用应用期间允许",
+    "仅在运行期间允许",
+    "While using the app",
+)
+
+PROMO_OVERLAY_CTA_LABELS: Tuple[str, ...] = (
+    "立即体验",
+    "马上体验",
+    "去体验",
+    "立即开启",
+    "去看看",
+    "立即试用",
+)
+
+PROMO_OVERLAY_KEYWORDS: Tuple[str, ...] = (
+    "正式上线",
+    "全新上线",
+    "重磅上线",
+    "限时体验",
+    "新功能上线",
+)
+
+PROMO_OVERLAY_DISMISS_LABELS: Tuple[str, ...] = (
+    "关闭",
+    "跳过",
+    "暂不体验",
+    "稍后再说",
+    "以后再说",
+    "暂不",
+    "不再提示",
+    "知道了",
+    "我知道了",
+)
+
+_CHAT_CHROME_GUARD_LABELS = frozenset(
+    {
+        "新建对话",
+        "开启新对话",
+        "开启新会话",
+        "创建新对话",
+        "发消息或按住说话...",
+        "发消息或按住说话",
+        "发送消息",
+    }
+)
+
+
+def find_location_permission_allow_button(nodes: Sequence[UiNode]) -> Optional[UiNode]:
+    """
+    Locate the exact 'While using the app' (`仅在使用中允许`) button on an Android system
+    location-permission dialog.
+
+    Returns `None` for any non-location permission prompt (camera, photos, contacts, SMS,
+    storage, microphone, etc.) and never selects 'Always allow' (`始终允许`).
+    """
+    perm_nodes = [
+        n
+        for n in (nodes or ())
+        if n.is_visible and n.package in PERMISSION_PACKAGES
+    ]
+    if not perm_nodes:
+        return None
+
+    combined_texts = [
+        (n.text or "").strip()
+        for n in perm_nodes
+        if (n.text or "").strip()
+    ] + [
+        (n.desc or "").strip()
+        for n in perm_nodes
+        if (n.desc or "").strip()
+    ]
+    joined_lower = " ".join(combined_texts).lower()
+    if not any(kw.lower() in joined_lower for kw in LOCATION_PERMISSION_KEYWORDS):
+        return None
+    if any(bad.lower() in joined_lower for bad in NON_LOCATION_SENSITIVE_PERMISSIONS):
+        return None
+
+    allow_map = {lbl.lower(): idx for idx, lbl in enumerate(LOCATION_ALLOW_WHILE_USING_LABELS)}
+    candidates: List[Tuple[int, int, UiNode]] = []
+    for n in perm_nodes:
+        if not n.clickable:
+            continue
+        for raw in (n.text, n.desc):
+            lbl = (raw or "").strip().lower()
+            if lbl in allow_map:
+                candidates.append((allow_map[lbl], n.y1, n))
+                break
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: (item[0], item[1]))
+    return candidates[0][2]
+
+
+def find_promo_overlay_dismiss_button(
+    nodes: Sequence[UiNode],
+    *,
+    expected_pkg: Optional[str] = None,
+    profile: Optional[AppProfile] = None,
+) -> Optional[UiNode]:
+    """
+    Detect an in-app launch promotional splash/sheet overlay (e.g., Qwen's `HappyWan 正式上线`
+    modal with `立即体验` + clickable `关闭`) and return its clickable dismiss control.
+
+    Strictly refuses to fire when any safety/payment/login/quota/permission blocker is present
+    or when normal chat input / new-chat chrome is already visible.
+    """
+    visible = [n for n in (nodes or ()) if n.is_visible]
+    if not visible:
+        return None
+
+    prof = profile or GENERIC_PROFILE
+    pkg = expected_pkg or prof.package
+    if detect_safety_or_blocker(visible, foreground_pkg=pkg, check_privacy=False) is not None:
+        return None
+
+    app_nodes = [n for n in visible if (not pkg or n.package == pkg)]
+    if not app_nodes:
+        return None
+
+    # Never dismiss when normal chat composer (EditText) or new-chat top chrome is already visible.
+    input_kind, _ = find_input_target(app_nodes, prof, allow_draft_textview=False)
+    if input_kind != "not_found":
+        return None
+    for n in app_nodes:
+        if (n.text or "").strip() in _CHAT_CHROME_GUARD_LABELS or (n.desc or "").strip() in _CHAT_CHROME_GUARD_LABELS:
+            return None
+
+    compact_strings: List[str] = []
+    for n in app_nodes:
+        for raw in (n.text, n.desc):
+            s = (raw or "").strip()
+            if s and len(s) <= 80:
+                compact_strings.append(s)
+
+    has_promo_cue = any(
+        s in PROMO_OVERLAY_CTA_LABELS or any(kw in s for kw in PROMO_OVERLAY_KEYWORDS)
+        for s in compact_strings
+    )
+    if not has_promo_cue:
+        return None
+
+    dismiss_rank = {lbl: idx for idx, lbl in enumerate(PROMO_OVERLAY_DISMISS_LABELS)}
+    candidates: List[Tuple[int, int, UiNode]] = []
+    for n in app_nodes:
+        if not n.clickable:
+            continue
+        for raw in (n.desc, n.text):
+            lbl = (raw or "").strip()
+            if lbl in dismiss_rank:
+                candidates.append((dismiss_rank[lbl], n.y1, n))
+                break
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: (item[0], item[1]))
+    return candidates[0][2]

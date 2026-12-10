@@ -40,6 +40,8 @@ from .xml_ui import (
     build_ui_digest,
     detect_safety_or_blocker,
     find_input_target,
+    find_location_permission_allow_button,
+    find_promo_overlay_dismiss_button,
     find_send_button,
     inspect_input_emptiness,
     is_ime_package,
@@ -232,6 +234,56 @@ class ActionResult:
         return data
 
 
+def handle_location_permission_dialog(
+    adb: AdbClient,
+    nodes: Optional[Sequence[UiNode]] = None,
+    *,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> Tuple[bool, List[UiNode]]:
+    """
+    If an Android system location-permission dialog is covering the screen, tap the
+    'While using the app' (`仅在使用中允许`) button and return `(True, refreshed_nodes)`.
+    Never clicks 'Always allow' or non-location permissions.
+    """
+    cur_nodes = list(nodes) if nodes is not None else _dump_nodes(adb)
+    btn = find_location_permission_allow_button(cur_nodes)
+    if btn is None:
+        return False, cur_nodes
+    adb.tap(*btn.center)
+    sleep_fn(0.8)
+    try:
+        refreshed = _dump_nodes(adb)
+    except (AdbError, ValueError):
+        refreshed = cur_nodes
+    return True, refreshed
+
+
+def dismiss_promo_overlay(
+    adb: AdbClient,
+    nodes: Optional[Sequence[UiNode]] = None,
+    *,
+    profile: Optional[AppProfile] = None,
+    expected_pkg: Optional[str] = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> Tuple[bool, List[UiNode]]:
+    """
+    If an in-app launch promotional splash/modal (e.g., Qwen's `HappyWan 正式上线` sheet) is
+    covering the screen without any safety/payment/login blocker, tap its dismiss control
+    (`关闭` / `跳过` / etc.) and return `(True, refreshed_nodes)`.
+    """
+    cur_nodes = list(nodes) if nodes is not None else _dump_nodes(adb)
+    btn = find_promo_overlay_dismiss_button(cur_nodes, expected_pkg=expected_pkg, profile=profile)
+    if btn is None:
+        return False, cur_nodes
+    adb.tap(*btn.center)
+    sleep_fn(0.7)
+    try:
+        refreshed = _dump_nodes(adb)
+    except (AdbError, ValueError):
+        refreshed = cur_nodes
+    return True, refreshed
+
+
 def perform_agent_action(
     adb: AdbClient, *, launch: Optional[str] = None, tap_desc: Optional[str] = None,
     tap_text: Optional[str] = None, tap_label: Optional[str] = None, text_contains: bool = False,
@@ -239,7 +291,8 @@ def perform_agent_action(
     swipe_duration_ms: int = 320, key_back: bool = False, dismiss_keyboard: bool = False,
     y_min: int = 0, y_max: int = 2340, match_index: int = 0, settle_sec: float = 0.8,
     launch_wait_sec: float = 2.2, inspect_after: bool = True, max_items: int = 28,
-    wake: bool = False, sleep_fn: Callable[[float], None] = time.sleep,
+    wake: bool = False, auto_dismiss_promo: bool = True, auto_allow_location: bool = True,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> ActionResult:
     """Execute the agent's requested navigation and inspect the resulting screen."""
     primary_count = sum(
@@ -322,6 +375,18 @@ def perform_agent_action(
                 return result("needs_agent", "UI_DUMP_UNAVAILABLE", warning=str(exc))
             nodes = None
         blocker = detect_safety_or_blocker(nodes or [], foreground_pkg=state.foreground_package, check_privacy=False)
+        if auto_allow_location and blocker and blocker.reason == "PERMISSION_POPUP" and nodes is not None:
+            handled_loc, nodes = handle_location_permission_dialog(adb, nodes, sleep_fn=sleep_fn)
+            if handled_loc:
+                state = query_device_state(adb)
+                blocker = detect_safety_or_blocker(nodes, foreground_pkg=state.foreground_package, check_privacy=False)
+        if auto_dismiss_promo and blocker is None and nodes is not None:
+            prof_hint = resolve_profile("auto", foreground_package=target_pkg or state.foreground_package)
+            dismissed, nodes = dismiss_promo_overlay(
+                adb, nodes, profile=prof_hint, expected_pkg=target_pkg or state.foreground_package, sleep_fn=sleep_fn
+            )
+            if dismissed:
+                blocker = detect_safety_or_blocker(nodes, foreground_pkg=state.foreground_package, check_privacy=False)
         if blocker and blocker.status == "blocked":
             return result("blocked", blocker.reason, nodes, blocker)
         if selector:
@@ -387,6 +452,19 @@ def perform_agent_action(
         except (AdbError, ValueError) as exc:
             return result("acted", "ACTION_COMPLETED", warning=str(exc))
         blocker = detect_safety_or_blocker(nodes, foreground_pkg=state.foreground_package, check_privacy=True)
+        if auto_allow_location and blocker and blocker.reason == "PERMISSION_POPUP":
+            handled_loc, nodes = handle_location_permission_dialog(adb, nodes, sleep_fn=sleep_fn)
+            if handled_loc:
+                state = query_device_state(adb, include_ime=True)
+                blocker = detect_safety_or_blocker(nodes, foreground_pkg=state.foreground_package, check_privacy=True)
+        if auto_dismiss_promo and blocker is None and (target_pkg is not None or not primary_count):
+            prof_hint = resolve_profile("auto", foreground_package=target_pkg or state.foreground_package)
+            dismissed, nodes = dismiss_promo_overlay(
+                adb, nodes, profile=prof_hint, expected_pkg=target_pkg or state.foreground_package, sleep_fn=sleep_fn
+            )
+            if dismissed:
+                state = query_device_state(adb, include_ime=True)
+                blocker = detect_safety_or_blocker(nodes, foreground_pkg=state.foreground_package, check_privacy=True)
         return result("acted", "ACTION_COMPLETED", nodes, blocker)
     return result("acted", "ACTION_COMPLETED", nodes, ui_phase="before_action" if nodes is not None else None)
 
@@ -404,6 +482,8 @@ def send_prompt(
     initial_nodes: Optional[Sequence[UiNode]] = None,
     before_send: Optional[Callable[[], None]] = None,
     restore_ime_before_send: bool = False,
+    auto_dismiss_promo: bool = True,
+    auto_allow_location: bool = True,
 ) -> SendResult:
     """
     Send a UTF-8 prompt into an already-open chat screen while enforcing the Code-vs-Agent boundary:
@@ -519,6 +599,12 @@ def send_prompt(
             )
 
     blocker = detect_safety_or_blocker(nodes, foreground_pkg=fg_pkg, check_privacy=True)
+    if auto_allow_location and blocker is not None and blocker.reason == "PERMISSION_POPUP":
+        handled_loc, nodes = handle_location_permission_dialog(adb, nodes, sleep_fn=sleep_fn)
+        if handled_loc:
+            state = query_device_state(adb)
+            fg_pkg = state.foreground_package or fg_pkg
+            blocker = detect_safety_or_blocker(nodes, foreground_pkg=fg_pkg, check_privacy=True)
     if blocker is not None:
         return SendResult(
             ok=False,
@@ -573,8 +659,29 @@ def send_prompt(
             last_nodes=tuple(nodes),
         )
 
-    # 4. Locate input target (including Doubao voice->text mode switch)
+    # 4. Locate input target (including Doubao voice->text mode switch & promo overlay recovery)
     kind, target = find_input_target(nodes, effective_profile)
+    if kind == "not_found" and auto_dismiss_promo:
+        dismissed, nodes = dismiss_promo_overlay(
+            adb, nodes, profile=effective_profile, expected_pkg=expected_pkg, sleep_fn=sleep_fn
+        )
+        if dismissed:
+            blocker = detect_safety_or_blocker(nodes, foreground_pkg=fg_pkg, check_privacy=True)
+            if blocker is not None:
+                return SendResult(
+                    ok=False,
+                    status=blocker.status,
+                    reason=blocker.reason,
+                    serial=adb.serial,
+                    app=profile.name,
+                    package=fg_pkg,
+                    ime_restored=True,
+                    message=blocker.message,
+                    blocker=blocker,
+                    ui_digest=build_ui_digest(nodes),
+                    last_nodes=tuple(nodes),
+                )
+            kind, target = find_input_target(nodes, effective_profile)
     switched = kind == "switch_to_text"
     in_outer_ime_session = bool(getattr(adb, "in_adb_ime_session", False))
     if restore_ime_before_send and in_outer_ime_session:

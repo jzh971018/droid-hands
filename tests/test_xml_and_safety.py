@@ -241,6 +241,167 @@ class TestXmlAndSafety(unittest.TestCase):
             self.assertIsNotNone(b, f"Expected AUTH_OR_CAPTCHA_BLOCKED for {label!r}")
             self.assertEqual((b.status, b.reason), ("blocked", "AUTH_OR_CAPTCHA_BLOCKED"))
 
+    def test_location_permission_finder_strict_scope_and_wait_auto_allow(self) -> None:
+        from droid_hands import (
+            CompletionConfig,
+            DeviceStateSnapshot,
+            find_location_permission_allow_button,
+            wait_for_completion,
+        )
+
+        # 1) Real MIUI location permission dialog -> selects exact "仅在使用中允许"
+        loc_xml = """<hierarchy rotation="0">
+          <node class="android.widget.TextView" package="com.lbe.security.miui" text="是否允许“千问”获取位置信息" bounds="[221,1552][859,1669]" clickable="false" />
+          <node class="android.widget.Button" package="com.lbe.security.miui" text="拒绝" bounds="[122,1713][958,1845]" clickable="true" />
+          <node class="android.widget.Button" package="com.lbe.security.miui" text="本次运行允许" bounds="[122,1878][958,2010]" clickable="true" />
+          <node class="android.widget.Button" package="com.lbe.security.miui" text="仅在使用中允许" bounds="[122,2043][958,2175]" clickable="true" />
+        </hierarchy>"""
+        loc_nodes = parse_ui_nodes(loc_xml)
+        btn = find_location_permission_allow_button(loc_nodes)
+        self.assertIsNotNone(btn)
+        self.assertEqual(btn.text, "仅在使用中允许")
+
+        # 2) Non-location sensitive permissions MUST return None
+        for prompt_txt in ("是否允许“千问”访问通讯录", "是否允许“千问”访问相册照片", "是否允许“千问”使用相机拍照"):
+            other_xml = f"""<hierarchy rotation="0">
+              <node class="android.widget.TextView" package="com.lbe.security.miui" text="{prompt_txt}" bounds="[221,1552][859,1669]" clickable="false" />
+              <node class="android.widget.Button" package="com.lbe.security.miui" text="仅在使用中允许" bounds="[122,2043][958,2175]" clickable="true" />
+            </hierarchy>"""
+            self.assertIsNone(find_location_permission_allow_button(parse_ui_nodes(other_xml)))
+
+        # 3) Always-allow only (no while-using option) MUST return None
+        always_only_xml = """<hierarchy rotation="0">
+          <node class="android.widget.TextView" package="com.lbe.security.miui" text="是否允许获取位置信息" bounds="[221,1552][859,1669]" clickable="false" />
+          <node class="android.widget.Button" package="com.lbe.security.miui" text="始终允许" bounds="[122,2043][958,2175]" clickable="true" />
+        </hierarchy>"""
+        self.assertIsNone(find_location_permission_allow_button(parse_ui_nodes(always_only_xml)))
+
+        # 4) End-to-end wait_for_completion auto-taps 仅在使用中允许 and completes seamlessly
+        reply_xml = """<hierarchy rotation="0">
+          <node class="android.widget.TextView" package="com.aliyun.tongyi" text="为你找到附近高性价比热拿铁：三立方咖啡 17.9元，30分钟送达。" bounds="[33,620][1047,836]" />
+          <node class="android.widget.FrameLayout" package="com.aliyun.tongyi" content-desc="重新生成回答" bounds="[347,1811][435,1899]" clickable="true" />
+        </hierarchy>"""
+        reply_nodes = parse_ui_nodes(reply_xml)
+
+        class FakeLocAdb:
+            serial = "192.0.2.10:5555"
+            active_agent = None
+
+            def __init__(self, seq):
+                self.seq = list(seq)
+                self.taps = []
+                self.idx = 0
+
+            def tap(self, x, y):
+                self.taps.append((x, y))
+
+            def dump_ui_nodes(self):
+                out = self.seq[min(self.idx, len(self.seq) - 1)]
+                self.idx += 1
+                return list(out)
+
+            def shell(self, cmd, **kw):
+                from types import SimpleNamespace
+                return SimpleNamespace(
+                    returncode=0,
+                    stdout="mWakefulness=Awake\nmShowingLockscreen=false\nmCurrentFocus=Window{u0 com.aliyun.tongyi/.MainActivity}\n",
+                    stderr="",
+                )
+
+        now = [0.0]
+
+        def sleep_fn(sec):
+            now[0] += sec
+
+        adb_auto = FakeLocAdb([loc_nodes, reply_nodes, reply_nodes])
+        cfg_auto = CompletionConfig.for_profile(QWEN_PROFILE, initial_sleep=0.0, poll_interval=1.0, timeout=15.0, auto_allow_location=True)
+        res_auto = wait_for_completion(
+            adb_auto,  # type: ignore[arg-type]
+            QWEN_PROFILE,
+            prompt="帮我挑附近两杯热拿铁",
+            baseline_texts=(),
+            baseline_done_count=0,
+            config=cfg_auto,
+            sleep_fn=sleep_fn,
+            clock_fn=lambda: now[0],
+            initial_state=DeviceStateSnapshot(wakefulness="Awake", locked=False, notification_shade_open=False, foreground_package="com.aliyun.tongyi", foreground_activity=None),
+        )
+        self.assertTrue(res_auto.ok, res_auto.message)
+        self.assertEqual(adb_auto.taps, [(540, 2109)])
+
+        # With auto_allow_location=False, returns PERMISSION_POPUP without tapping
+        adb_manual = FakeLocAdb([loc_nodes])
+        cfg_manual = CompletionConfig.for_profile(QWEN_PROFILE, initial_sleep=0.0, poll_interval=1.0, timeout=15.0, auto_allow_location=False)
+        res_manual = wait_for_completion(
+            adb_manual,  # type: ignore[arg-type]
+            QWEN_PROFILE,
+            prompt="帮我挑附近两杯热拿铁",
+            baseline_texts=(),
+            baseline_done_count=0,
+            config=cfg_manual,
+            sleep_fn=sleep_fn,
+            clock_fn=lambda: now[0],
+            initial_state=DeviceStateSnapshot(wakefulness="Awake", locked=False, notification_shade_open=False, foreground_package="com.aliyun.tongyi", foreground_activity=None),
+        )
+        self.assertFalse(res_manual.ok)
+        self.assertEqual(res_manual.reason, "PERMISSION_POPUP")
+        self.assertEqual(adb_manual.taps, [])
+
+    def test_promo_overlay_dismiss_finder_and_safety_guards(self) -> None:
+        from droid_hands import dismiss_promo_overlay, find_promo_overlay_dismiss_button
+
+        # Real Qwen HappyWan launch promo modal
+        promo_xml = """<hierarchy rotation="0">
+          <node class="android.widget.TextView" package="com.aliyun.tongyi" text="HappyWan 正式上线" bounds="[55,1899][1025,1987]" clickable="false" />
+          <node class="android.widget.TextView" package="com.aliyun.tongyi" text="阿里最新顶级模型，45秒视频直出" bounds="[55,2020][1025,2064]" clickable="false" />
+          <node class="android.widget.TextView" package="com.aliyun.tongyi" text="立即体验" bounds="[74,2119][1006,2257]" clickable="true" />
+          <node class="android.widget.ImageView" package="com.aliyun.tongyi" content-desc="关闭" bounds="[975,1278][1041,1344]" clickable="true" />
+        </hierarchy>"""
+        promo_nodes = parse_ui_nodes(promo_xml)
+        close_btn = find_promo_overlay_dismiss_button(promo_nodes, expected_pkg=QWEN_PROFILE.package, profile=QWEN_PROFILE)
+        self.assertIsNotNone(close_btn)
+        self.assertEqual(close_btn.center, (1008, 1311))
+
+        # Normal chat home screen MUST NOT trigger dismiss
+        home_xml = """<hierarchy rotation="0">
+          <node class="android.widget.ImageView" package="com.aliyun.tongyi" content-desc="新建对话" bounds="[132,109][242,219]" clickable="true" />
+          <node class="android.widget.TextView" package="com.aliyun.tongyi" text="发消息或按住说话..." bounds="[172,2134][722,2193]" clickable="false" />
+          <node class="android.widget.TextView" package="com.aliyun.tongyi" text="立即体验" bounds="[74,1800][300,1860]" clickable="true" />
+          <node class="android.widget.ImageView" package="com.aliyun.tongyi" content-desc="关闭" bounds="[975,1278][1041,1344]" clickable="true" />
+        </hierarchy>"""
+        self.assertIsNone(find_promo_overlay_dismiss_button(parse_ui_nodes(home_xml), expected_pkg=QWEN_PROFILE.package, profile=QWEN_PROFILE))
+
+        # Payment/quota wall with 关闭 MUST NOT trigger promo dismiss
+        pay_xml = """<hierarchy rotation="0">
+          <node class="android.widget.TextView" package="com.aliyun.tongyi" text="开通会员立即体验" bounds="[100,1200][900,1280]" />
+          <node class="android.widget.TextView" package="com.aliyun.tongyi" text="确认支付 ¥19.9" bounds="[100,1500][900,1600]" clickable="true" />
+          <node class="android.widget.ImageView" package="com.aliyun.tongyi" content-desc="关闭" bounds="[975,1000][1041,1066]" clickable="true" />
+        </hierarchy>"""
+        self.assertIsNone(find_promo_overlay_dismiss_button(parse_ui_nodes(pay_xml), expected_pkg=QWEN_PROFILE.package, profile=QWEN_PROFILE))
+
+        # dismiss_promo_overlay taps 关闭 and refreshes nodes
+        class FakePromoAdb:
+            def __init__(self):
+                self.taps = []
+
+            def tap(self, x, y):
+                self.taps.append((x, y))
+
+            def dump_ui_nodes(self):
+                return parse_ui_nodes(home_xml)
+
+        adb = FakePromoAdb()
+        dismissed, after = dismiss_promo_overlay(
+            adb,  # type: ignore[arg-type]
+            promo_nodes,
+            profile=QWEN_PROFILE,
+            expected_pkg=QWEN_PROFILE.package,
+            sleep_fn=lambda _: None,
+        )
+        self.assertTrue(dismissed)
+        self.assertEqual(adb.taps, [(1008, 1311)])
+        self.assertTrue(any(n.desc == "新建对话" for n in after))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -22,6 +22,7 @@ from .xml_ui import (
     UiNode,
     build_ui_digest,
     detect_safety_or_blocker,
+    find_location_permission_allow_button,
     is_ime_package,
 )
 
@@ -425,6 +426,7 @@ class CompletionConfig:
     stable_polls_text_only: int = 2
     max_consecutive_dump_errors: int = 4
     adaptive_poll_schedule: Tuple[float, ...] = ()
+    auto_allow_location: bool = True
 
     def next_active_poll_sleep(self, step: int) -> float:
         if not self.adaptive_poll_schedule:
@@ -441,6 +443,7 @@ class CompletionConfig:
         timeout: Optional[float] = None,
         *,
         adaptive: Optional[bool] = None,
+        auto_allow_location: bool = True,
     ) -> "CompletionConfig":
         use_adaptive = (
             initial_sleep is None and poll_interval is None
@@ -470,6 +473,7 @@ class CompletionConfig:
             timeout=tout_s,
             marker_confirm_sleep=confirm_s,
             adaptive_poll_schedule=schedule,
+            auto_allow_location=bool(auto_allow_location),
         )
 
 
@@ -863,6 +867,129 @@ def find_media_image_nodes(
     return [item[2] for item in scored]
 
 
+def _find_prompt_bubble_bottom(
+    nodes: Sequence[UiNode],
+    prompt: Optional[str],
+    expected_pkg: Optional[str] = None,
+) -> Optional[int]:
+    """Return the bottom y2 of the lowest visible chat node echoing `prompt`, or None."""
+    norm_prompt = _norm_text(prompt or "")
+    if len(norm_prompt) < 6:
+        return None
+    min_match_len = min(12, len(norm_prompt))
+    bottom_y: Optional[int] = None
+    for n in nodes or ():
+        if not n.is_visible or not _node_allowed_for_chat(n, expected_pkg):
+            continue
+        if "EditText" in (n.cls or "") or n.y1 < 180 or n.y2 > 1960:
+            continue
+        raw = (n.text or "").strip()
+        if not raw:
+            continue
+        norm_cand = _norm_text(raw)
+        if len(norm_cand) < min_match_len:
+            continue
+        if _is_prompt_echo(norm_cand, norm_prompt):
+            if bottom_y is None or n.y2 > bottom_y:
+                bottom_y = n.y2
+    return bottom_y
+
+
+def _is_vertical_shift_of_baseline(
+    cur_media: Sequence[UiNode],
+    baseline_media: Sequence[UiNode],
+) -> bool:
+    """
+    Detect when visible media containers are solely prior-turn containers shifted upward by a
+    new user message bubble (same width/x-alignment/height, strictly smaller or equal y1).
+    """
+    if not cur_media or not baseline_media or len(cur_media) > len(baseline_media):
+        return False
+    for cm in cur_media:
+        matched = False
+        for bm in baseline_media:
+            if (
+                cm.short_cls == bm.short_cls
+                and abs(cm.x1 - bm.x1) <= 8
+                and abs(cm.x2 - bm.x2) <= 8
+                and abs(cm.height - bm.height) <= 10
+                and cm.y1 <= bm.y1
+            ):
+                matched = True
+                break
+        if not matched:
+            return False
+    return True
+
+
+def _evaluate_media_turn_readiness(
+    nodes: Sequence[UiNode],
+    *,
+    profile: AppProfile,
+    expected_pkg: Optional[str] = None,
+    prompt: Optional[str] = None,
+    baseline_media_nodes: Sequence[UiNode] = (),
+) -> Tuple[List[UiNode], bool, bool, bool, bool, Optional[int]]:
+    """
+    Evaluate geometric readiness of the newest generated image in the current viewport.
+
+    Returns:
+      `(fresh_media_nodes, has_ready_on_newest, has_done_below_newest,
+        has_done_below_prompt, only_shifted_baseline, prompt_anchor_y)`
+    """
+    all_media = find_media_image_nodes(nodes, expected_pkg=expected_pkg)
+    prompt_anchor_y = _find_prompt_bubble_bottom(nodes, prompt, expected_pkg=expected_pkg)
+    if prompt_anchor_y is not None:
+        fresh_media = [m for m in all_media if m.y2 > prompt_anchor_y + 20]
+    else:
+        fresh_media = list(all_media)
+
+    only_shifted_baseline = (
+        bool(baseline_media_nodes)
+        and (
+            (prompt_anchor_y is not None and not fresh_media)
+            or (prompt_anchor_y is None and _is_vertical_shift_of_baseline(fresh_media, baseline_media_nodes))
+        )
+    )
+
+    newest = fresh_media[0] if fresh_media else None
+    min_y_for_prompt = (prompt_anchor_y - 20) if prompt_anchor_y is not None else 200
+    done_descs = set(profile.done_descs)
+    done_texts = set(profile.done_texts)
+
+    has_ready_on_newest = False
+    has_done_below_newest = False
+    has_done_below_prompt = False
+
+    for n in nodes or ():
+        if not n.is_visible or not _node_allowed_for_chat(n, expected_pkg):
+            continue
+        if n.y1 < 200 or n.y2 > 2020:
+            continue
+        t = (n.text or "").strip()
+        d = (n.desc or "").strip()
+
+        if newest is not None and (t in MEDIA_READY_LABELS or d in MEDIA_READY_LABELS):
+            if n.y1 >= max(min_y_for_prompt, newest.y1 - 40) and n.y1 <= newest.y2 + 140:
+                has_ready_on_newest = True
+
+        is_done_marker = (d in done_descs) or (t in done_texts)
+        if is_done_marker:
+            if prompt_anchor_y is not None and n.y1 >= min_y_for_prompt:
+                has_done_below_prompt = True
+            if newest is not None and n.y1 >= max(min_y_for_prompt, newest.y2 - 120):
+                has_done_below_newest = True
+
+    return (
+        fresh_media,
+        has_ready_on_newest,
+        has_done_below_newest,
+        has_done_below_prompt,
+        only_shifted_baseline,
+        prompt_anchor_y,
+    )
+
+
 def _media_snapshot(
     nodes: Sequence[UiNode],
     expected_pkg: Optional[str] = None,
@@ -1109,14 +1236,17 @@ def _validate_poll_screen_and_blockers(
     sleep_fn: Callable[[float], None],
     clock_fn: Callable[[], float],
     start_ts: float,
-) -> Tuple[DeviceStateSnapshot, Optional[str], Optional[CompletionResult]]:
-    drifted_pkg, next_expected_pkg = _inspect_nodes_package_drift(nodes, expected_pkg)
+    *,
+    auto_allow_location: bool = True,
+) -> Tuple[DeviceStateSnapshot, Optional[str], Optional[CompletionResult], List[UiNode]]:
+    cur_nodes = list(nodes)
+    drifted_pkg, next_expected_pkg = _inspect_nodes_package_drift(cur_nodes, expected_pkg)
     has_systemui_body = any(
-        n.is_visible and n.package == "com.android.systemui" and n.y2 > 225 for n in nodes
+        n.is_visible and n.package == "com.android.systemui" and n.y2 > 225 for n in cur_nodes
     )
     needs_state_check = (
         polls == 1
-        or not nodes
+        or not cur_nodes
         or drifted_pkg is not None
         or has_systemui_body
     )
@@ -1131,18 +1261,53 @@ def _validate_poll_screen_and_blockers(
                 elapsed_sec=clock_fn() - start_ts,
                 polls=polls,
                 message=screen_err[1],
-                ui_digest=build_ui_digest(nodes),
-                last_nodes=tuple(nodes),
-            )
+                ui_digest=build_ui_digest(cur_nodes),
+                last_nodes=tuple(cur_nodes),
+            ), cur_nodes
         poll_fg = state.foreground_package
     else:
         poll_fg = next_expected_pkg or expected_pkg or state.foreground_package
 
     blocker = detect_safety_or_blocker(
-        nodes,
+        cur_nodes,
         foreground_pkg=poll_fg or expected_pkg,
         check_privacy=True,
     )
+    if (
+        blocker is not None
+        and blocker.reason == "PERMISSION_POPUP"
+        and auto_allow_location
+        and callable(getattr(adb, "tap", None))
+    ):
+        allow_btn = find_location_permission_allow_button(cur_nodes)
+        if allow_btn is not None:
+            adb.tap(*allow_btn.center)
+            sleep_fn(0.8)
+            state = preflight_device_state(adb, wake, sleep_fn)
+            screen_err = _screen_error(state)
+            if screen_err is not None:
+                return state, expected_pkg, CompletionResult(
+                    ok=False,
+                    status="needs_agent",
+                    reason=screen_err[0],
+                    elapsed_sec=clock_fn() - start_ts,
+                    polls=polls,
+                    message=screen_err[1],
+                    ui_digest=build_ui_digest(cur_nodes),
+                    last_nodes=tuple(cur_nodes),
+                ), cur_nodes
+            try:
+                cur_nodes = _dump_nodes(adb)
+            except (AdbError, ValueError):
+                pass
+            drifted_pkg, next_expected_pkg = _inspect_nodes_package_drift(cur_nodes, expected_pkg)
+            poll_fg = state.foreground_package or next_expected_pkg or expected_pkg
+            blocker = detect_safety_or_blocker(
+                cur_nodes,
+                foreground_pkg=poll_fg or expected_pkg,
+                check_privacy=True,
+            )
+
     if blocker is not None:
         return state, expected_pkg, CompletionResult(
             ok=False,
@@ -1152,9 +1317,9 @@ def _validate_poll_screen_and_blockers(
             polls=polls,
             message=blocker.message,
             blocker=blocker,
-            ui_digest=build_ui_digest(nodes),
-            last_nodes=tuple(nodes),
-        )
+            ui_digest=build_ui_digest(cur_nodes),
+            last_nodes=tuple(cur_nodes),
+        ), cur_nodes
 
     if state.notification_shade_open:
         return state, expected_pkg, CompletionResult(
@@ -1164,9 +1329,9 @@ def _validate_poll_screen_and_blockers(
             elapsed_sec=clock_fn() - start_ts,
             polls=polls,
             message="System notification shade / control center opened during completion wait.",
-            ui_digest=build_ui_digest(nodes),
-            last_nodes=tuple(nodes),
-        )
+            ui_digest=build_ui_digest(cur_nodes),
+            last_nodes=tuple(cur_nodes),
+        ), cur_nodes
 
     if poll_fg in NON_CHAT_SYSTEM_PACKAGES or (
         expected_pkg and poll_fg and poll_fg != expected_pkg
@@ -1181,10 +1346,10 @@ def _validate_poll_screen_and_blockers(
                 f"Foreground app drifted from {expected_pkg or profile.display_name!r} "
                 f"to {poll_fg!r} during completion wait."
             ),
-            ui_digest=build_ui_digest(nodes),
-            last_nodes=tuple(nodes),
+            ui_digest=build_ui_digest(cur_nodes),
+            last_nodes=tuple(cur_nodes),
             observed_package=poll_fg,
-        )
+        ), cur_nodes
 
     expected_pkg = next_expected_pkg
     if drifted_pkg is not None:
@@ -1198,11 +1363,11 @@ def _validate_poll_screen_and_blockers(
                 f"Visible UI belongs to {drifted_pkg!r} instead of target chat app "
                 f"{expected_pkg or profile.display_name!r} (app may have crashed to launcher, switched, or been covered by a floating window)."
             ),
-            ui_digest=build_ui_digest(nodes),
-            last_nodes=tuple(nodes),
+            ui_digest=build_ui_digest(cur_nodes),
+            last_nodes=tuple(cur_nodes),
             observed_package=drifted_pkg,
-        )
-    return state, expected_pkg, None
+        ), cur_nodes
+    return state, expected_pkg, None, cur_nodes
 
 
 def _sleep_or_wait_quiet(
@@ -1344,11 +1509,22 @@ def wait_for_completion(
             sleep_fn(min(err_sleep, rem))
             continue
 
-        state, expected_pkg, blocker_err = _validate_poll_screen_and_blockers(
-            adb, nodes, polls, state, expected_pkg, profile, wake, sleep_fn, clock_fn, start_ts
+        state, expected_pkg, blocker_err, nodes = _validate_poll_screen_and_blockers(
+            adb,
+            nodes,
+            polls,
+            state,
+            expected_pkg,
+            profile,
+            wake,
+            sleep_fn,
+            clock_fn,
+            start_ts,
+            auto_allow_location=cfg.auto_allow_location,
         )
         if blocker_err is not None:
             return blocker_err
+        last_nodes = nodes
 
         (
             content_texts,
@@ -1477,6 +1653,7 @@ def wait_for_media_completion(
     poll_interval: float = 2.5,
     render_settle_sec: float = 2.5,
     scroll_probe_on_idle: bool = True,
+    auto_allow_location: bool = True,
     foreground_pkg: Optional[str] = None,
     wake: bool = False,
     sleep_fn: Callable[[float], None] = time.sleep,
@@ -1506,19 +1683,21 @@ def wait_for_media_completion(
     assert state_res is not None
     state = state_res
 
+    baseline_media_nodes = find_media_image_nodes(baseline_nodes, expected_pkg=expected_pkg)
     baseline_media_sig, _, baseline_tail_texts = _media_snapshot(baseline_nodes, expected_pkg=expected_pkg)
     agent = _get_active_agent(adb) if sleep_fn is time.sleep else None
     prefetched_nodes: Optional[List[UiNode]] = None
 
     if initial_sleep > 0:
+        effective_init = min(initial_sleep, timeout)
         if agent is not None:
-            init_timeout_ms = min(5000, max(700, int(initial_sleep * 1000)))
-            init_min_ms = min(1500, max(0, int(initial_sleep * 1000)))
+            init_timeout_ms = max(700, int(effective_init * 1000))
+            init_min_ms = min(1500, init_timeout_ms) if effective_init <= 5.0 else init_timeout_ms
             agent, prefetched_nodes = _sleep_or_wait_quiet(
                 agent, init_timeout_ms / 1000.0, sleep_fn, quiet_ms=700, min_wait_ms=init_min_ms
             )
         else:
-            sleep_fn(min(initial_sleep, timeout))
+            sleep_fn(effective_init)
 
     polls = 0
     consecutive_dump_errors = 0
@@ -1582,24 +1761,56 @@ def wait_for_media_completion(
             sleep_fn(min(poll_interval, rem))
             continue
 
-        state, expected_pkg, blocker_err = _validate_poll_screen_and_blockers(
-            adb, nodes, polls, state, expected_pkg, profile, wake, sleep_fn, clock_fn, start_ts
+        state, expected_pkg, blocker_err, nodes = _validate_poll_screen_and_blockers(
+            adb,
+            nodes,
+            polls,
+            state,
+            expected_pkg,
+            profile,
+            wake,
+            sleep_fn,
+            clock_fn,
+            start_ts,
+            auto_allow_location=auto_allow_location,
         )
         if blocker_err is not None:
             return blocker_err
+        last_nodes = nodes
 
         busy_ctrl = has_active_busy_control(nodes, profile, expected_pkg=expected_pkg)
         media_nodes = find_media_image_nodes(nodes, expected_pkg=expected_pkg)
         cur_media_sig, has_ready_label, cur_tail_texts = _media_snapshot(nodes, expected_pkg=expected_pkg)
         done_now = count_done_markers(nodes, profile=profile, expected_pkg=expected_pkg)
-        media_changed = bool(media_nodes) and (
-            not baseline_media_sig
-            or cur_media_sig != baseline_media_sig
-            or (bool(cur_tail_texts) and cur_tail_texts != baseline_tail_texts)
+        (
+            fresh_media_nodes,
+            has_ready_on_newest,
+            has_done_below_newest,
+            has_done_below_prompt,
+            only_shifted_baseline,
+            prompt_anchor_y,
+        ) = _evaluate_media_turn_readiness(
+            nodes,
+            profile=profile,
+            expected_pkg=expected_pkg,
+            prompt=prompt,
+            baseline_media_nodes=baseline_media_nodes,
+        )
+        newest_media_ready = has_ready_on_newest or has_done_below_newest
+        is_multi_turn_media = bool(baseline_media_sig) or baseline_done_count > 0
+        media_changed = (
+            bool(fresh_media_nodes)
+            and not only_shifted_baseline
+            and (
+                not baseline_media_sig
+                or cur_media_sig != baseline_media_sig
+                or (bool(cur_tail_texts) and cur_tail_texts != baseline_tail_texts)
+            )
         )
         already_finished = (
-            has_ready_label
-            and bool(media_nodes)
+            bool(fresh_media_nodes)
+            and not only_shifted_baseline
+            and has_ready_on_newest
             and done_now >= 1
             and (done_now > baseline_done_count or media_changed)
         )
@@ -1623,7 +1834,7 @@ def wait_for_media_completion(
                 prompt=prompt,
                 baseline_nodes=baseline_nodes,
             )
-            if fail_text and not (has_ready_label and bool(media_nodes)):
+            if fail_text and not (has_ready_on_newest and bool(fresh_media_nodes)):
                 return CompletionResult(
                     ok=False,
                     status="failed",
@@ -1636,16 +1847,26 @@ def wait_for_media_completion(
                     last_nodes=tuple(nodes),
                 )
 
-            has_media_evidence = bool(media_nodes) or has_ready_label
+            has_media_evidence = bool(fresh_media_nodes) or (
+                has_ready_label and prompt_anchor_y is None and not only_shifted_baseline
+            )
             signal: Optional[str] = None
 
-            if done_now > baseline_done_count and has_media_evidence:
+            done_increased_for_turn = done_now > baseline_done_count and (
+                prompt_anchor_y is None or has_done_below_prompt or has_ready_on_newest
+            )
+            if done_increased_for_turn and has_media_evidence and (not is_multi_turn_media or newest_media_ready):
                 signal = "done_marker+media"
-            elif saw_busy and (has_media_evidence or done_now >= 1):
+            elif saw_busy and (
+                (has_media_evidence and not only_shifted_baseline)
+                or (done_now >= 1 and (prompt_anchor_y is None or has_done_below_prompt))
+            ):
                 idle_confirm_polls += 1
-                if idle_confirm_polls >= 1 or (media_changed and (has_ready_label or done_now >= 1)):
+                if idle_confirm_polls >= 1 or (media_changed and (has_ready_on_newest or done_now >= 1)):
                     signal = "busy_to_idle+media"
-            elif media_changed and (has_ready_label or done_now >= 1):
+            elif media_changed and (
+                newest_media_ready if is_multi_turn_media else (has_ready_label or done_now >= 1)
+            ):
                 cur_state_sig = (cur_media_sig, cur_tail_texts, done_now)
                 if prev_appeared_sig == cur_state_sig:
                     appeared_confirm_polls += 1
@@ -1655,7 +1876,10 @@ def wait_for_media_completion(
                 if appeared_confirm_polls >= 1:
                     signal = "media_appeared"
 
-            if signal is None and not has_media_evidence and done_now <= baseline_done_count:
+            if signal is None and (
+                (not has_media_evidence and done_now <= baseline_done_count)
+                or only_shifted_baseline
+            ):
                 no_media_idle_polls += 1
                 now_ts = clock_fn()
                 elapsed_now = now_ts - start_ts

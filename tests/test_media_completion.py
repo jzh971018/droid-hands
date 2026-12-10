@@ -317,6 +317,81 @@ class MediaCompletionTests(unittest.TestCase):
         self.assertEqual(res2.reason, "MEDIA_GENERATION_FAILED")
         self.assertGreaterEqual(len(adb2.swipes), 1)
 
+    def test_turn2_shifted_old_image_and_loading_placeholder_never_false_completes(self) -> None:
+        """
+        Regression for multi-turn Turn 2 (#13 / #15): when Turn 1's finished image + `变高清`
+        shift upward above Turn 2's prompt bubble and Turn 2 shows an unready loading skeleton
+        below, wait_for_media_completion MUST NOT exit early via `media_appeared` until Turn 2's
+        own finished image + ready/done badge appear.
+        """
+        prompt2 = "再生成一张9:16竖屏适配手机锁屏的2027新年冬日壁纸变体"
+        baseline_nodes = [
+            _qnode(cls="android.widget.ImageView", bounds=(72, 600, 767, 1500), clickable=True),
+            _qnode(text="变高清", bounds=(210, 1420, 320, 1470)),
+            _qnode(desc="重新生成回答", bounds=(347, 1560, 435, 1648), clickable=True),
+        ]
+        # Polls 1-3: Turn 1 shifted up + Turn 2 prompt bubble + Turn 2 unready loading placeholder
+        loading_turn2 = [
+            _qnode(cls="android.widget.ImageView", bounds=(72, 220, 767, 1120), clickable=True),
+            _qnode(text="变高清", bounds=(210, 1040, 320, 1090)),
+            _qnode(desc="重新生成回答", bounds=(347, 1140, 435, 1210), clickable=True),
+            _qnode(text=prompt2, bounds=(220, 1240, 1047, 1360)),
+            _qnode(cls="android.widget.FrameLayout", bounds=(72, 1390, 598, 1920), clickable=True),
+        ]
+        # Poll 4-5: Turn 2 actually finishes and renders its own image + 变高清 + 重新生成回答
+        finished_turn2 = [
+            _qnode(text="没问题，这就继续为您创作一张竖屏锁屏壁纸！", bounds=(33, 272, 1047, 416)),
+            _qnode(cls="android.widget.FrameLayout", bounds=(72, 471, 598, 1407), clickable=True),
+            _qnode(text="变高清", bounds=(261, 1332, 360, 1371)),
+            _qnode(desc="重新生成回答", bounds=(347, 1811, 435, 1899), clickable=True),
+        ]
+
+        clock = FakeClock()
+        adb = FakeMediaAdb([loading_turn2, loading_turn2, loading_turn2, finished_turn2, finished_turn2, finished_turn2])
+        res = wait_for_media_completion(
+            adb,  # type: ignore[arg-type]
+            QWEN_PROFILE,
+            prompt=prompt2,
+            baseline_nodes=baseline_nodes,
+            baseline_done_count=1,
+            timeout=90.0,
+            initial_sleep=4.0,
+            poll_interval=2.5,
+            render_settle_sec=0.0,
+            sleep_fn=clock.sleep,
+            clock_fn=clock,
+        )
+        self.assertTrue(res.ok, res.message)
+        self.assertGreaterEqual(res.polls, 5)
+        media_hits = find_media_image_nodes(res.last_nodes, expected_pkg=QWEN_PROFILE.package)
+        self.assertEqual(media_hits[0].bounds, (72, 471, 598, 1407))
+
+        # Pure vertical shift of Turn 1 with prompt=None must also NOT false-complete
+        shifted_only = [
+            _qnode(cls="android.widget.ImageView", bounds=(72, 240, 767, 1140), clickable=True),
+            _qnode(text="变高清", bounds=(210, 1060, 320, 1110)),
+            _qnode(desc="重新生成回答", bounds=(347, 1180, 435, 1260), clickable=True),
+        ]
+        clock2 = FakeClock()
+        adb2 = FakeMediaAdb([shifted_only, shifted_only, shifted_only, finished_turn2, finished_turn2])
+        res2 = wait_for_media_completion(
+            adb2,  # type: ignore[arg-type]
+            QWEN_PROFILE,
+            prompt=None,
+            baseline_nodes=baseline_nodes,
+            baseline_done_count=1,
+            timeout=90.0,
+            initial_sleep=4.0,
+            poll_interval=2.5,
+            render_settle_sec=0.0,
+            scroll_probe_on_idle=False,
+            sleep_fn=clock2.sleep,
+            clock_fn=clock2,
+        )
+        self.assertTrue(res2.ok, res2.message)
+        self.assertGreaterEqual(res2.polls, 5)
+        self.assertEqual(find_media_image_nodes(res2.last_nodes, expected_pkg=QWEN_PROFILE.package)[0].bounds, (72, 471, 598, 1407))
+
 
 if __name__ == "__main__":
     unittest.main()
