@@ -483,14 +483,12 @@ def resolve_serial(
         return online[0].serial, transports
 
     # Multiple online transports: probe physical `ro.serialno` to deduplicate Wireless ADB aliases.
-    mdns_hw_re = re.compile(r"^adb-([A-Za-z0-9]+)-[A-Za-z0-9]+\._adb-tls-connect\._tcp")
     enriched: List[DeviceTransport] = []
     responsive: List[DeviceTransport] = []
     unresponsive: List[DeviceTransport] = []
     for t in online:
         hw = _probe_hw_serial(resolved_adb, t.serial, runner=run_fn)
         if hw is None:
-            m_hint = mdns_hw_re.match(t.serial)
             hinted = DeviceTransport(
                 serial=t.serial,
                 state=t.state,
@@ -498,7 +496,7 @@ def resolve_serial(
                 model=t.model,
                 device=t.device,
                 transport_id=t.transport_id,
-                hw_serial=m_hint.group(1) if m_hint else None,
+                hw_serial=_extract_mdns_hw_hint(t.serial),
             )
             enriched.append(hinted)
             unresponsive.append(hinted)
@@ -1027,29 +1025,8 @@ class _AdbSocketTransport:
                     except OSError:
                         pass
 
-        sock = self._connect_service(f"shell:{cmd}", max(0.5, deadline - time.monotonic()))
-        chunks: List[bytes] = []
-        try:
-            while True:
-                rem = deadline - time.monotonic()
-                if rem <= 0:
-                    raise socket.timeout("ADB shell timed out")
-                sock.settimeout(rem)
-                data = sock.recv(65536)
-                if not data:
-                    break
-                chunks.append(data)
-        except socket.timeout:
-            raise
-        except OSError as exc:
-            raise _AdbTransportInterrupted(f"ADB legacy shell disconnected mid-command: {exc}") from exc
-        finally:
-            try:
-                sock.close()
-            except OSError:
-                pass
-        text = b"".join(chunks).decode("utf-8", errors="replace").replace("\r\n", "\n")
-        return text, "", 0
+        # Legacy ADB v1 `shell:<cmd>` silently masks exit codes as 0; reject so AdbClient falls back cleanly to adb subprocess.
+        raise _AdbServiceRejected("ADB shell,v2,raw service unavailable on transport")
 
     def run_shell(self, cmd: str, timeout: float) -> Tuple[str, str, int]:
         if self._v2_supported and self._can_use_persistent(cmd):
@@ -1477,10 +1454,6 @@ class AdbClient:
                 pass
         proc = self.shell("dumpsys input_method", timeout=10.0, check=False)
         return parse_ime_visibility(proc.stdout or "", adb_ime=self.adb_ime)
-
-    def is_soft_keyboard_shown(self) -> bool:
-        """Return True only when a non-AdbIME full soft keyboard (e.g. SogouIME) is visibly shown."""
-        return self.get_ime_visibility().full_soft_keyboard_shown
 
     def dismiss_soft_keyboard_if_shown(
         self,

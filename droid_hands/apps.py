@@ -4,6 +4,16 @@ from dataclasses import dataclass
 from typing import Dict, Optional, Tuple
 
 
+COMMON_TOOL_BUSY_PILLS: Tuple[str, ...] = (
+    "分析任务",
+    "执行代码",
+    "生成文档",
+    "生成文件",
+    "规划任务",
+    "调用工具",
+)
+
+
 @dataclass(frozen=True)
 class AppProfile:
     """
@@ -61,24 +71,7 @@ class AppProfile:
     initial_sleep: float = 15.0
     poll_interval: float = 4.5
     timeout: float = 90.0
-    tool_busy_pills: Tuple[str, ...] = (
-        "分析任务",
-        "执行代码",
-        "生成文档",
-        "生成文件",
-        "规划任务",
-        "调用工具",
-    )
-
-
-COMMON_TOOL_BUSY_PILLS: Tuple[str, ...] = (
-    "分析任务",
-    "执行代码",
-    "生成文档",
-    "生成文件",
-    "规划任务",
-    "调用工具",
-)
+    tool_busy_pills: Tuple[str, ...] = COMMON_TOOL_BUSY_PILLS
 
 
 COMMON_BUSY_DESCS: Tuple[str, ...] = (

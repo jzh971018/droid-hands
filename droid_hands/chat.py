@@ -292,6 +292,7 @@ def perform_agent_action(
     y_min: int = 0, y_max: int = 2340, match_index: int = 0, settle_sec: float = 0.8,
     launch_wait_sec: float = 2.2, inspect_after: bool = True, max_items: int = 28,
     wake: bool = False, auto_dismiss_promo: bool = True, auto_allow_location: bool = True,
+    include_ime: bool = True, known_nodes: Optional[Sequence[UiNode]] = None,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> ActionResult:
     """Execute the agent's requested navigation and inspect the resulting screen."""
@@ -336,7 +337,9 @@ def perform_agent_action(
 
     selector = tap_desc is not None or tap_text is not None or tap_label is not None
     wants_tap = selector or tap_xy is not None
+    launched_app = False
     if target_pkg and state.foreground_package != target_pkg:
+        launched_app = True
         adb.launch_app(target_pkg)
         agent_fast = _get_active_agent(adb) if sleep_fn is time.sleep else None
         if agent_fast is not None and launch_wait_sec > 0.35:
@@ -368,12 +371,15 @@ def perform_agent_action(
     if wants_tap:
         if state.notification_shade_open:
             return result("needs_agent", "NOTIFICATION_SHADE_OPEN")
-        try:
-            nodes = _dump_nodes(adb)
-        except (AdbError, ValueError) as exc:
-            if selector:
-                return result("needs_agent", "UI_DUMP_UNAVAILABLE", warning=str(exc))
-            nodes = None
+        if known_nodes and not launched_app and not dismiss_keyboard:
+            nodes = list(known_nodes)
+        else:
+            try:
+                nodes = _dump_nodes(adb)
+            except (AdbError, ValueError) as exc:
+                if selector:
+                    return result("needs_agent", "UI_DUMP_UNAVAILABLE", warning=str(exc))
+                nodes = None
         blocker = detect_safety_or_blocker(nodes or [], foreground_pkg=state.foreground_package, check_privacy=False)
         if auto_allow_location and blocker and blocker.reason == "PERMISSION_POPUP" and nodes is not None:
             handled_loc, nodes = handle_location_permission_dialog(adb, nodes, sleep_fn=sleep_fn)
@@ -442,20 +448,41 @@ def perform_agent_action(
         adb.swipe(*swipe_coords, duration_ms=swipe_duration_ms)
     elif key_back:
         adb.keyevent("KEYCODE_BACK")
+    prefetched_after_nodes: Optional[List[UiNode]] = None
     if primary_count:
-        sleep_fn(settle_sec)
+        agent_settle = _get_active_agent(adb) if sleep_fn is time.sleep else None
+        if agent_settle is not None and settle_sec > 0:
+            try:
+                t_ms = max(220, int(settle_sec * 1000))
+                min_ms = min(150, t_ms)
+                _, tree = agent_settle.wait_quiet(
+                    quiet_ms=220,
+                    timeout_ms=t_ms,
+                    min_wait_ms=min_ms,
+                    include_tree=bool(inspect_after),
+                )
+                if inspect_after and tree is not None:
+                    prefetched_after_nodes = tree
+            except AgentError:
+                sleep_fn(settle_sec)
+        else:
+            sleep_fn(settle_sec)
 
     if inspect_after:
-        state = query_device_state(adb, include_ime=True)
-        try:
-            nodes = _dump_nodes(adb)
-        except (AdbError, ValueError) as exc:
-            return result("acted", "ACTION_COMPLETED", warning=str(exc))
+        if primary_count or launched_app or dismiss_keyboard or include_ime:
+            state = query_device_state(adb, include_ime=include_ime)
+        if prefetched_after_nodes is not None:
+            nodes = prefetched_after_nodes
+        else:
+            try:
+                nodes = _dump_nodes(adb)
+            except (AdbError, ValueError) as exc:
+                return result("acted", "ACTION_COMPLETED", warning=str(exc))
         blocker = detect_safety_or_blocker(nodes, foreground_pkg=state.foreground_package, check_privacy=True)
         if auto_allow_location and blocker and blocker.reason == "PERMISSION_POPUP":
             handled_loc, nodes = handle_location_permission_dialog(adb, nodes, sleep_fn=sleep_fn)
             if handled_loc:
-                state = query_device_state(adb, include_ime=True)
+                state = query_device_state(adb, include_ime=include_ime)
                 blocker = detect_safety_or_blocker(nodes, foreground_pkg=state.foreground_package, check_privacy=True)
         if auto_dismiss_promo and blocker is None and (target_pkg is not None or not primary_count):
             prof_hint = resolve_profile("auto", foreground_package=target_pkg or state.foreground_package)
@@ -463,7 +490,7 @@ def perform_agent_action(
                 adb, nodes, profile=prof_hint, expected_pkg=target_pkg or state.foreground_package, sleep_fn=sleep_fn
             )
             if dismissed:
-                state = query_device_state(adb, include_ime=True)
+                state = query_device_state(adb, include_ime=include_ime)
                 blocker = detect_safety_or_blocker(nodes, foreground_pkg=state.foreground_package, check_privacy=True)
         return result("acted", "ACTION_COMPLETED", nodes, blocker)
     return result("acted", "ACTION_COMPLETED", nodes, ui_phase="before_action" if nodes is not None else None)
@@ -1106,38 +1133,51 @@ def send_prompt(
             # Restore SogouIME and collapse any popped soft keyboard BEFORE `before_send()`
             # (e.g. starting screenrecord) so the `ADB Keyboard {ON}` banner never enters video.
             session.close()
-            dismiss_fn = getattr(adb, "dismiss_soft_keyboard_if_shown", None)
-            if callable(dismiss_fn):
-                sleep_fn(0.2)
-                kb_state = dismiss_fn(sleep_fn=sleep_fn)
-                if hasattr(kb_state, "full_soft_keyboard_shown"):
-                    keyboard_hidden = not bool(kb_state.full_soft_keyboard_shown)
+            if not used_agent_set_text:
+                dismiss_fn = getattr(adb, "dismiss_soft_keyboard_if_shown", None)
+                if callable(dismiss_fn):
+                    sleep_fn(0.2)
+                    kb_state = dismiss_fn(sleep_fn=sleep_fn)
+                    if hasattr(kb_state, "full_soft_keyboard_shown"):
+                        keyboard_hidden = not bool(kb_state.full_soft_keyboard_shown)
+                for dump_attempt in range(2):
+                    try:
+                        clean_nodes = _dump_nodes(adb)
+                        clean_send = find_send_button(clean_nodes, effective_profile)
+                        if clean_send is not None:
+                            send_xy = clean_send.center
+                            typed_nodes = clean_nodes
+                        break
+                    except AdbError as exc:
+                        if exc.code == "UI_DUMP_IDLE_BUSY" and dump_attempt == 0:
+                            sleep_fn(0.35)
+                            continue
+                        break
+                    except ValueError:
+                        break
+            else:
+                keyboard_hidden = True
             dismissed_before_send = True
-            for dump_attempt in range(2):
-                try:
-                    clean_nodes = _dump_nodes(adb)
-                    clean_send = find_send_button(clean_nodes, effective_profile)
-                    if clean_send is not None:
-                        send_xy = clean_send.center
-                        typed_nodes = clean_nodes
-                    break
-                except AdbError as exc:
-                    if exc.code == "UI_DUMP_IDLE_BUSY" and dump_attempt == 0:
-                        sleep_fn(0.35)
-                        continue
-                    break
-                except ValueError:
-                    break
         if before_send is not None:
             before_send()
         adb.tap(*send_xy)
-        sleep_fn(0.3)
+        if not used_agent_set_text:
+            sleep_fn(0.3)
 
     # Upon exiting `with adb.adb_ime_session():`, SogouIME is ALREADY restored (unless owned by an outer
     # batch `adb_ime_session()`). If the chat app kept EditText focus after Send and SogouIME popped up
     # its full virtual keyboard, collapse it once via `dumpsys input_method` verification.
     if in_outer_ime_session or getattr(adb, "in_adb_ime_session", False):
         keyboard_hidden = True
+    elif used_agent_set_text:
+        # Agent ACTION_SET_TEXT never switches IME or focuses the soft keyboard on Qwen/DeepSeek.
+        dismiss_fn = getattr(adb, "dismiss_soft_keyboard_if_shown", None)
+        if callable(dismiss_fn):
+            kb_state = dismiss_fn(sleep_fn=sleep_fn)
+            if hasattr(kb_state, "full_soft_keyboard_shown"):
+                keyboard_hidden = not bool(kb_state.full_soft_keyboard_shown)
+        else:
+            keyboard_hidden = True
     elif not dismissed_before_send:
         dismiss_fn = getattr(adb, "dismiss_soft_keyboard_if_shown", None)
         if callable(dismiss_fn):
@@ -1407,6 +1447,7 @@ def auto_chat(
                         wake=wake,
                         dismiss_keyboard=(getattr(send_res, "keyboard_hidden", None) is not True),
                         sleep_fn=sleep_fn,
+                        device_state=send_res.device_state,
                     )
                     pull_future.result()
                 rec_succeeded = True
@@ -1425,6 +1466,7 @@ def auto_chat(
                     wake=wake,
                     dismiss_keyboard=(getattr(send_res, "keyboard_hidden", None) is not True),
                     sleep_fn=sleep_fn,
+                    device_state=send_res.device_state,
                 )
         except PrivacyBlockedError as exc:
             return ChatResult(

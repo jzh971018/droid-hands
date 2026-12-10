@@ -164,7 +164,12 @@ def crop_clean_image(
     if w <= 0 or h <= 0:
         raise ValueError(f"Invalid image dimensions: {im.size}")
 
-    has_ime_bar = detect_adb_keyboard_bar(im)
+    # Only scan pixels for the ADBKeyboard bar when mode/bottom actually depends on it.
+    needs_ime_scan = (
+        (mode == "auto" and top is None and bottom is None and (w, h) == (STANDARD_WIDTH, STANDARD_HEIGHT))
+        or ((top is not None or mode == "custom") and bottom is None)
+    )
+    has_ime_bar = detect_adb_keyboard_bar(im) if needs_ime_scan else False
     scaled = False
 
     if top is not None or bottom is not None or mode == "custom":
@@ -197,9 +202,10 @@ def crop_clean_image(
             f"Invalid crop bounds top={c_top}, bottom={c_bottom} for image size {w}x{h}."
         )
 
-    rgb = im.convert("RGB")
     box = (0, c_top, w, c_bottom)
-    cropped = rgb.crop(box)
+    cropped = im.crop(box)
+    if cropped.mode != "RGB":
+        cropped = cropped.convert("RGB")
     report = CropReport(
         input_size=(w, h),
         output_size=cropped.size,
@@ -347,6 +353,7 @@ def capture_clean(
     sleep_fn: Callable[[float], None] = time.sleep,
     scroll_to_top: bool = False,
     max_top_swipes: int = 6,
+    device_state: Optional[Any] = None,
 ) -> List[ScreenshotArtifact]:
     """
     Capture 1..N lossless screenshots directly via `exec-out screencap -p`,
@@ -361,7 +368,11 @@ def capture_clean(
     if max_top_swipes < 0:
         raise ValueError("max_top_swipes must be >= 0.")
 
-    state = preflight_device_state(adb, wake, sleep_fn)
+    state = (
+        device_state
+        if (device_state is not None and not (wake and getattr(device_state, "wakefulness", None) in ("Asleep", "Dozing")))
+        else preflight_device_state(adb, wake, sleep_fn)
+    )
     if state.wakefulness in ("Asleep", "Dozing"):
         raise AdbError(
             "SCREEN_ASLEEP",
@@ -448,7 +459,7 @@ def capture_clean(
                     return None, None, None, frame_hash, True
                 assert im_full is not None
                 image, crop_report = crop_clean_image(im_full, mode=mode, top=top, bottom=bottom)
-                raw_obj: Union[Image.Image, None] = im_full.copy() if raw_base is not None else None
+                raw_obj: Union[Image.Image, None] = im_full if raw_base is not None else None
                 return raw_obj, image, crop_report, frame_hash, False
             except AgentError:
                 agent = None
@@ -463,7 +474,7 @@ def capture_clean(
         if scroll_to_top and max_top_swipes > 0 and agent is not None:
             # Zero-screenshot scroll-to-top using in-memory UiAutomation tree (~30ms/check).
             try:
-                sig_prev = _top_content_signature(agent.dump_nodes())
+                sig_prev = _top_content_signature(known_nodes if known_nodes else agent.dump_nodes())
                 if sig_prev:
                     for _ in range(max_top_swipes):
                         agent.drag(*SCROLL_TOP_SWIPE, move_ms=160, hold_ms=45, steps=14)

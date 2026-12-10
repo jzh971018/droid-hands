@@ -169,6 +169,11 @@ class _PromptEchoMatcher:
         self.md_pos = 0
         self.started = False
 
+    def reset(self) -> None:
+        self.norm_pos = 0
+        self.md_pos = 0
+        self.started = False
+
     @property
     def remaining_norm(self) -> str:
         return self.prompt_norm[self.norm_pos :]
@@ -521,6 +526,10 @@ def _analyze_turn_state(
     baseline_texts: Optional[Sequence[str]] = None,
     baseline_done_count: int = 0,
     expected_pkg: Optional[str] = None,
+    *,
+    precomputed_chrome_norm: Optional[Set[str]] = None,
+    precomputed_greeting_norm: Optional[Tuple[Set[str], Set[str]]] = None,
+    precomputed_echo_matcher: Optional[_PromptEchoMatcher] = None,
 ) -> Tuple[List[str], List[str], bool, Optional[str], bool, Optional[str], bool]:
     """
     Analyze visible UI nodes for a single polling tick.
@@ -531,18 +540,28 @@ def _analyze_turn_state(
     target_pkg = expected_pkg or profile.package
     app_nodes = [n for n in nodes if _node_allowed_for_chat(n, target_pkg)]
 
-    chrome_norm = {
-        _norm_text(t)
-        for t in (
-            profile.chrome_texts
-            + profile.input_placeholders
-            + profile.send_texts
-        )
-        if t
-    }
-    greeting_norm = {_norm_text(t) for t in profile.home_greeting_markers if t}
-    greeting_norm_stripped = {g.rstrip("？?！!。.~～") for g in greeting_norm if g}
-    echo_matcher = _PromptEchoMatcher(prompt)
+    if precomputed_chrome_norm is not None:
+        chrome_norm = precomputed_chrome_norm
+    else:
+        chrome_norm = {
+            _norm_text(t)
+            for t in (
+                profile.chrome_texts
+                + profile.input_placeholders
+                + profile.send_texts
+            )
+            if t
+        }
+    if precomputed_greeting_norm is not None:
+        greeting_norm, greeting_norm_stripped = precomputed_greeting_norm
+    else:
+        greeting_norm = {_norm_text(t) for t in profile.home_greeting_markers if t}
+        greeting_norm_stripped = {g.rstrip("？?！!。.~～") for g in greeting_norm if g}
+    if precomputed_echo_matcher is not None:
+        echo_matcher = precomputed_echo_matcher
+        echo_matcher.reset()
+    else:
+        echo_matcher = _PromptEchoMatcher(prompt)
 
     # Exclude inline tool composer cards (e.g. Qwen `PPT创作` / `AI写作` tool sheet with `content-desc="关闭工具"`),
     # whose template chips and option controls sit inside the bottom composer panel (`y1 >= close_btn.y1 - 24`)
@@ -1070,6 +1089,7 @@ def detect_media_failure(
     expected_pkg: Optional[str] = None,
     prompt: Optional[str] = None,
     baseline_nodes: Sequence[UiNode] = (),
+    baseline_failure_counts: Optional[Counter] = None,
 ) -> Optional[str]:
     """
     Detect an in-chat image generation failure placeholder or safety refusal
@@ -1080,10 +1100,15 @@ def detect_media_failure(
     cur_hits = _collect_media_failure_hits(nodes, expected_pkg=expected_pkg, prompt_norm=prompt_norm)
     if not cur_hits:
         return None
-    if baseline_nodes:
+    if baseline_failure_counts is not None:
+        base_counts = Counter(baseline_failure_counts)
+    elif baseline_nodes:
         base_counts = Counter(
             _collect_media_failure_hits(baseline_nodes, expected_pkg=expected_pkg, prompt_norm=prompt_norm)
         )
+    else:
+        base_counts = None
+    if base_counts:
         novel_hits: List[str] = []
         for h in cur_hits:
             if base_counts[h] > 0:
@@ -1457,6 +1482,15 @@ def wait_for_completion(
         else:
             sleep_fn(min(cfg.initial_sleep, cfg.timeout))
 
+    pre_chrome_norm = {
+        _norm_text(t)
+        for t in (profile.chrome_texts + profile.input_placeholders + profile.send_texts)
+        if t
+    }
+    pre_greeting_norm = {_norm_text(t) for t in profile.home_greeting_markers if t}
+    pre_greeting_pair = (pre_greeting_norm, {g.rstrip("？?！!。.~～") for g in pre_greeting_norm if g})
+    pre_echo_matcher = _PromptEchoMatcher(prompt)
+
     while True:
         elapsed = clock_fn() - start_ts
         if elapsed > cfg.timeout and polls > 0:
@@ -1541,6 +1575,9 @@ def wait_for_completion(
             baseline_texts=baseline_texts,
             baseline_done_count=baseline_done_count,
             expected_pkg=expected_pkg,
+            precomputed_chrome_norm=pre_chrome_norm,
+            precomputed_greeting_norm=pre_greeting_pair,
+            precomputed_echo_matcher=pre_echo_matcher,
         )
         last_novel = novel_texts
         last_was_busy = is_busy
@@ -1685,6 +1722,11 @@ def wait_for_media_completion(
 
     baseline_media_nodes = find_media_image_nodes(baseline_nodes, expected_pkg=expected_pkg)
     baseline_media_sig, _, baseline_tail_texts = _media_snapshot(baseline_nodes, expected_pkg=expected_pkg)
+    baseline_fail_counts = (
+        Counter(_collect_media_failure_hits(baseline_nodes, expected_pkg=expected_pkg, prompt_norm=_norm_text(prompt or "")))
+        if baseline_nodes
+        else Counter()
+    )
     agent = _get_active_agent(adb) if sleep_fn is time.sleep else None
     prefetched_nodes: Optional[List[UiNode]] = None
 
@@ -1779,7 +1821,6 @@ def wait_for_media_completion(
         last_nodes = nodes
 
         busy_ctrl = has_active_busy_control(nodes, profile, expected_pkg=expected_pkg)
-        media_nodes = find_media_image_nodes(nodes, expected_pkg=expected_pkg)
         cur_media_sig, has_ready_label, cur_tail_texts = _media_snapshot(nodes, expected_pkg=expected_pkg)
         done_now = count_done_markers(nodes, profile=profile, expected_pkg=expected_pkg)
         (
@@ -1832,7 +1873,7 @@ def wait_for_media_completion(
                 nodes,
                 expected_pkg=expected_pkg,
                 prompt=prompt,
-                baseline_nodes=baseline_nodes,
+                baseline_failure_counts=baseline_fail_counts,
             )
             if fail_text and not (has_ready_on_newest and bool(fresh_media_nodes)):
                 return CompletionResult(
@@ -1933,13 +1974,25 @@ def wait_for_media_completion(
             if signal is not None:
                 final_nodes = list(nodes)
                 if render_settle_sec > 0:
-                    sleep_fn(render_settle_sec)
-                    try:
-                        refreshed = _dump_nodes(adb)
-                        if refreshed:
-                            final_nodes = refreshed
-                    except (AdbError, ValueError):
-                        pass
+                    if agent is not None:
+                        settle_ms = max(350, int(render_settle_sec * 1000))
+                        agent, settled_nodes = _sleep_or_wait_quiet(
+                            agent,
+                            settle_ms / 1000.0,
+                            sleep_fn,
+                            quiet_ms=350,
+                            min_wait_ms=min(550, settle_ms),
+                        )
+                        if settled_nodes:
+                            final_nodes = settled_nodes
+                    else:
+                        sleep_fn(render_settle_sec)
+                        try:
+                            refreshed = _dump_nodes(adb)
+                            if refreshed:
+                                final_nodes = refreshed
+                        except (AdbError, ValueError):
+                            pass
                 return CompletionResult(
                     ok=True,
                     status="completed",

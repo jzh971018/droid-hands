@@ -361,6 +361,8 @@ class TestXmlAndSafety(unittest.TestCase):
         close_btn = find_promo_overlay_dismiss_button(promo_nodes, expected_pkg=QWEN_PROFILE.package, profile=QWEN_PROFILE)
         self.assertIsNotNone(close_btn)
         self.assertEqual(close_btn.center, (1008, 1311))
+        # Also works when profile=None (regression test for GENERIC_PROFILE import)
+        self.assertIsNotNone(find_promo_overlay_dismiss_button(promo_nodes))
 
         # Normal chat home screen MUST NOT trigger dismiss
         home_xml = """<hierarchy rotation="0">

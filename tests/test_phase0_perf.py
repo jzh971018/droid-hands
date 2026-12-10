@@ -223,18 +223,32 @@ class TestPhase0AdbSocket(unittest.TestCase):
         self.assertIn(PNG_IEND_TRAILER, raw[-64:])
         self.assertEqual(raw, server.png_payload)
 
-    def test_legacy_shell_fallback_when_v2_rejected(self) -> None:
+    def test_v2_rejected_falls_back_to_runner_preserving_exit_code(self) -> None:
         server = FakeAdbServer(support_v2=False)
         self.addCleanup(server.close)
-        adb = AdbClient("192.0.2.10:5555", adb_bin="/bin/ls", adb_host="127.0.0.1", adb_port=server.port, use_socket=True)
+        fallback_calls = []
+
+        def fake_runner(cmd, **kw):
+            fallback_calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, f"ran:{cmd[-1]}\n", "")
+
+        adb = AdbClient(
+            "192.0.2.10:5555",
+            adb_bin="adb",
+            runner=fake_runner,
+            adb_host="127.0.0.1",
+            adb_port=server.port,
+            use_socket=True,
+        )
         self.addCleanup(adb.close)
 
         p1 = adb.shell("legacy_test", check=False)
         self.assertEqual((p1.returncode, p1.stdout), (0, "ran:legacy_test\n"))
         p2 = adb.shell("legacy_test_2", check=False)
         self.assertEqual((p2.returncode, p2.stdout), (0, "ran:legacy_test_2\n"))
-        # Second call goes directly to legacy shell: without retrying shell,v2,raw:
+        # Second call goes directly to subprocess runner without retrying rejected shell,v2,raw:
         self.assertEqual(server.services.count("shell,v2,raw:"), 1)
+        self.assertEqual(len(fallback_calls), 2)
 
     def test_unreachable_port_falls_back_to_runner_and_timeout_raises_command_timeout(self) -> None:
         # Allocate and close a port so connections get ConnectionRefusedError

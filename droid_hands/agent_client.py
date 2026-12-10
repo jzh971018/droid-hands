@@ -181,16 +181,14 @@ class DroidAgentClient:
         except Exception:
             pass
 
-    def _try_attach_existing_locked(self, local_sha: str) -> bool:
-        existing_port = self._find_existing_forward_port()
-        created_forward = False
-        port = existing_port
+    def _try_attach_existing_locked(self, local_sha: str, *, port: Optional[int] = None, keep_forward_on_fail: bool = False) -> bool:
+        if port is None:
+            port = self._find_existing_forward_port()
         if port is None:
             fwd = self._adb("forward", "tcp:0", f"localabstract:{self.socket_name}", timeout=5.0, check=False)
             if fwd.returncode != 0 or not (fwd.stdout or "").strip().isdigit():
                 return False
             port = int(fwd.stdout.strip())
-            created_forward = True
         self._forward_port = port
         try:
             sock = socket.create_connection(("127.0.0.1", port), timeout=1.5)
@@ -216,8 +214,9 @@ class DroidAgentClient:
         self._close_socket_locked()
         self._connected = False
         self._attached_persistent = False
-        self._remove_forward_port(port)
-        self._forward_port = None
+        if not keep_forward_on_fail:
+            self._remove_forward_port(port)
+            self._forward_port = None
         return False
 
     def _ensure_dex_pushed(self, local_sha: Optional[str] = None) -> None:
@@ -266,10 +265,23 @@ class DroidAgentClient:
                 except subprocess.TimeoutExpired:
                     pass
                 deadline = time.monotonic() + self.connect_timeout
-                while time.monotonic() < deadline:
-                    if self._try_attach_existing_locked(local_sha):
-                        return
-                    time.sleep(0.15)
+                # Reuse one adb forward port across cold-start retries (avoids 3 adb spawns per 150ms poll).
+                shared_port = self._find_existing_forward_port()
+                if shared_port is None:
+                    fwd = self._adb("forward", "tcp:0", f"localabstract:{self.socket_name}", timeout=5.0, check=False)
+                    if fwd.returncode == 0 and (fwd.stdout or "").strip().isdigit():
+                        shared_port = int(fwd.stdout.strip())
+                try:
+                    while time.monotonic() < deadline:
+                        if self._try_attach_existing_locked(
+                            local_sha, port=shared_port, keep_forward_on_fail=(shared_port is not None)
+                        ):
+                            return
+                        time.sleep(0.15)
+                finally:
+                    if not self._connected and shared_port is not None:
+                        self._remove_forward_port(shared_port)
+                        self._forward_port = None
                 raise AgentError(
                     "AGENT_START_FAILED",
                     f"Persistent agent did not respond to ping within {self.connect_timeout}s",
@@ -414,10 +426,6 @@ class DroidAgentClient:
                 self._connect_socket_locked()
                 self._connected = True
                 return self._rpc_locked(payload, timeout=timeout)
-
-    def ping(self) -> Dict[str, Any]:
-        hdr, _ = self.rpc({"cmd": "ping"}, timeout=5.0, retry_reconnect=True)
-        return hdr
 
     def device_state(self) -> Dict[str, Any]:
         hdr, _ = self.rpc({"cmd": "device_state"}, timeout=8.0, retry_reconnect=True)

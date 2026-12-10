@@ -346,6 +346,46 @@ class TestScreenshot(unittest.TestCase):
             self.assertEqual(state["back_presses"], 0)
             self.assertFalse(p4.exists())
 
+    def test_normal_mode_skips_ime_pixel_scan_and_reuses_device_state(self) -> None:
+        from unittest.mock import patch
+        from droid_hands import DeviceStateSnapshot
+
+        im = Image.new("RGB", (1080, 2340), (255, 255, 255))
+        with patch("droid_hands.screenshot.detect_adb_keyboard_bar", side_effect=AssertionError("must not scan")):
+            cropped, rep = crop_clean_image(im, mode="normal")
+        self.assertEqual(cropped.size, (1080, 2222))
+        self.assertEqual(rep.mode_used, "normal")
+
+        # When device_state is supplied (awake & unlocked), capture_clean skips preflight_device_state
+        buf = io.BytesIO()
+        im.save(buf, format="PNG")
+        png_bytes = buf.getvalue()
+
+        class MinimalCapAdb:
+            active_agent = None
+            in_adb_ime_session = False
+
+            def screencap_png(self):
+                return png_bytes
+
+        awake = DeviceStateSnapshot(
+            wakefulness="Awake", locked=False, notification_shade_open=False,
+            foreground_package="com.aliyun.tongyi", foreground_activity=None,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "fast.png"
+            with patch("droid_hands.screenshot.preflight_device_state", side_effect=AssertionError("should reuse device_state")):
+                arts = capture_clean(
+                    MinimalCapAdb(),  # type: ignore[arg-type]
+                    out_path=out,
+                    mode="normal",
+                    check_privacy=False,
+                    dismiss_keyboard=False,
+                    device_state=awake,
+                )
+            self.assertEqual(len(arts), 1)
+            self.assertTrue(out.is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

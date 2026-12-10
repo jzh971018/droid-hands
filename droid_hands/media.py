@@ -13,7 +13,8 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Set,
 
 from PIL import Image
 
-from .adb import AdbClient, AdbError, dump_ui_nodes
+from .adb import AdbClient, AdbError, dump_ui_nodes, get_active_agent
+from .agent_client import AgentError
 from .apps import GENERIC_PROFILE, AppProfile, resolve_profile
 from .completion import MEDIA_READY_LABELS, detect_media_failure, find_media_image_nodes
 from .screenshot import capture_clean
@@ -161,7 +162,6 @@ def attach_image_session(
         dismiss_fn = getattr(adb, "dismiss_soft_keyboard_if_shown", None)
         if callable(dismiss_fn):
             dismiss_fn(sleep_fn=sleep_fn)
-            sleep_fn(0.25)
 
         yield AttachmentInfo(uri=uri, package=target_pkg, filename=name, nodes=tuple(confirmed_nodes))
     finally:
@@ -252,8 +252,8 @@ def enable_save_sheet_watermark_switches(
     latest_nodes = list(nodes)
     toggled: List[str] = []
 
-    for idx, kw in enumerate(switch_keywords):
-        cur_nodes = latest_nodes if idx == 0 else dump_ui_nodes(adb)
+    for kw in switch_keywords:
+        cur_nodes = latest_nodes
         sw = next(
             (
                 n
@@ -350,14 +350,32 @@ def capture_image_result(
     if not media_nodes:
         raise AdbError("MEDIA_IMAGE_NOT_FOUND", "No generated image container found in current viewport.")
 
+    agent = get_active_agent(adb) if sleep_fn is time.sleep else None
+
+    def _wait_and_dump(wait_sec: float, quiet_ms: int = 260, min_ms: int = 260) -> List[UiNode]:
+        nonlocal agent
+        if agent is not None:
+            try:
+                t_ms = max(quiet_ms, int(wait_sec * 1000))
+                _, tree = agent.wait_quiet(
+                    quiet_ms=quiet_ms,
+                    timeout_ms=t_ms,
+                    min_wait_ms=min(min_ms, t_ms),
+                    include_tree=True,
+                )
+                if tree is not None:
+                    return tree
+            except AgentError:
+                agent = None
+        sleep_fn(wait_sec)
+        return dump_ui_nodes(adb)
+
     target = media_nodes[0]
     adb.tap(*target.center)
-    sleep_fn(1.5)
-    lb_nodes = dump_ui_nodes(adb)
+    lb_nodes = _wait_and_dump(1.5, quiet_ms=280, min_ms=320)
     if not is_image_lightbox_open(lb_nodes, profile=profile):
         adb.tap(*target.center)
-        sleep_fn(1.4)
-        lb_nodes = dump_ui_nodes(adb)
+        lb_nodes = _wait_and_dump(1.4, quiet_ms=280, min_ms=320)
     if not is_image_lightbox_open(lb_nodes, profile=profile):
         raise AdbError("LIGHTBOX_NOT_OPENED", f"Tapping image at {target.center} did not open full-screen preview.")
 
@@ -453,9 +471,8 @@ def capture_image_result(
     finally:
         for _ in range(3):
             adb.keyevent("KEYCODE_BACK")
-            sleep_fn(0.8)
             try:
-                back_nodes = dump_ui_nodes(adb)
+                back_nodes = _wait_and_dump(0.8, quiet_ms=220, min_ms=180)
                 if not is_image_lightbox_open(back_nodes, profile=profile):
                     break
             except Exception:
@@ -526,7 +543,6 @@ def scroll_composer_to_top(
     dismiss_fn = getattr(adb, "dismiss_soft_keyboard_if_shown", None)
     if scrolled and callable(dismiss_fn):
         dismiss_fn(sleep_fn=sleep_fn)
-        sleep_fn(0.25)
         refreshed = dump_ui_nodes(adb)
         if refreshed:
             cur_nodes = list(refreshed)
