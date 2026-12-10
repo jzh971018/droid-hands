@@ -284,6 +284,58 @@ def dismiss_promo_overlay(
     return True, refreshed
 
 
+def _resolve_screen_blockers(
+    adb: AdbClient,
+    nodes: List[UiNode],
+    state: DeviceStateSnapshot,
+    *,
+    check_privacy: bool,
+    auto_allow_location: bool,
+    auto_dismiss_promo: bool,
+    expected_pkg: Optional[str] = None,
+    profile_hint: Optional[AppProfile] = None,
+    include_ime: bool = True,
+    refresh_state_on_promo: bool = False,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> Tuple[List[UiNode], DeviceStateSnapshot, Optional[BlockerInfo]]:
+    """Evaluate blockers and optionally recover location-permission or promo overlays."""
+    blocker = detect_safety_or_blocker(nodes, foreground_pkg=state.foreground_package, check_privacy=check_privacy)
+    if auto_allow_location and blocker is not None and blocker.reason == "PERMISSION_POPUP":
+        handled_loc, nodes = handle_location_permission_dialog(adb, nodes, sleep_fn=sleep_fn)
+        if handled_loc:
+            state = query_device_state(adb, include_ime=include_ime)
+            blocker = detect_safety_or_blocker(nodes, foreground_pkg=state.foreground_package, check_privacy=check_privacy)
+    if auto_dismiss_promo and blocker is None:
+        pkg_hint = expected_pkg or state.foreground_package
+        prof = profile_hint or resolve_profile("auto", foreground_package=pkg_hint)
+        dismissed, nodes = dismiss_promo_overlay(
+            adb, nodes, profile=prof, expected_pkg=pkg_hint, sleep_fn=sleep_fn
+        )
+        if dismissed:
+            if refresh_state_on_promo:
+                state = query_device_state(adb, include_ime=include_ime)
+            blocker = detect_safety_or_blocker(nodes, foreground_pkg=state.foreground_package, check_privacy=check_privacy)
+    return nodes, state, blocker
+
+
+def _dismiss_keyboard_and_check_hidden(
+    adb: AdbClient,
+    *,
+    pre_sleep: float = 0.0,
+    default_if_missing: Optional[bool] = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> Optional[bool]:
+    dismiss_fn = getattr(adb, "dismiss_soft_keyboard_if_shown", None)
+    if not callable(dismiss_fn):
+        return default_if_missing
+    if pre_sleep > 0:
+        sleep_fn(pre_sleep)
+    kb_state = dismiss_fn(sleep_fn=sleep_fn)
+    if hasattr(kb_state, "full_soft_keyboard_shown"):
+        return not bool(kb_state.full_soft_keyboard_shown)
+    return None
+
+
 def perform_agent_action(
     adb: AdbClient, *, launch: Optional[str] = None, tap_desc: Optional[str] = None,
     tap_text: Optional[str] = None, tap_label: Optional[str] = None, text_contains: bool = False,
@@ -380,19 +432,19 @@ def perform_agent_action(
                 if selector:
                     return result("needs_agent", "UI_DUMP_UNAVAILABLE", warning=str(exc))
                 nodes = None
-        blocker = detect_safety_or_blocker(nodes or [], foreground_pkg=state.foreground_package, check_privacy=False)
-        if auto_allow_location and blocker and blocker.reason == "PERMISSION_POPUP" and nodes is not None:
-            handled_loc, nodes = handle_location_permission_dialog(adb, nodes, sleep_fn=sleep_fn)
-            if handled_loc:
-                state = query_device_state(adb)
-                blocker = detect_safety_or_blocker(nodes, foreground_pkg=state.foreground_package, check_privacy=False)
-        if auto_dismiss_promo and blocker is None and nodes is not None:
-            prof_hint = resolve_profile("auto", foreground_package=target_pkg or state.foreground_package)
-            dismissed, nodes = dismiss_promo_overlay(
-                adb, nodes, profile=prof_hint, expected_pkg=target_pkg or state.foreground_package, sleep_fn=sleep_fn
+        if nodes is not None:
+            nodes, state, blocker = _resolve_screen_blockers(
+                adb,
+                nodes,
+                state,
+                check_privacy=False,
+                auto_allow_location=auto_allow_location,
+                auto_dismiss_promo=auto_dismiss_promo,
+                expected_pkg=target_pkg or state.foreground_package,
+                sleep_fn=sleep_fn,
             )
-            if dismissed:
-                blocker = detect_safety_or_blocker(nodes, foreground_pkg=state.foreground_package, check_privacy=False)
+        else:
+            blocker = detect_safety_or_blocker([], foreground_pkg=state.foreground_package, check_privacy=False)
         if blocker and blocker.status == "blocked":
             return result("blocked", blocker.reason, nodes, blocker)
         if selector:
@@ -478,20 +530,18 @@ def perform_agent_action(
                 nodes = _dump_nodes(adb)
             except (AdbError, ValueError) as exc:
                 return result("acted", "ACTION_COMPLETED", warning=str(exc))
-        blocker = detect_safety_or_blocker(nodes, foreground_pkg=state.foreground_package, check_privacy=True)
-        if auto_allow_location and blocker and blocker.reason == "PERMISSION_POPUP":
-            handled_loc, nodes = handle_location_permission_dialog(adb, nodes, sleep_fn=sleep_fn)
-            if handled_loc:
-                state = query_device_state(adb, include_ime=include_ime)
-                blocker = detect_safety_or_blocker(nodes, foreground_pkg=state.foreground_package, check_privacy=True)
-        if auto_dismiss_promo and blocker is None and (target_pkg is not None or not primary_count):
-            prof_hint = resolve_profile("auto", foreground_package=target_pkg or state.foreground_package)
-            dismissed, nodes = dismiss_promo_overlay(
-                adb, nodes, profile=prof_hint, expected_pkg=target_pkg or state.foreground_package, sleep_fn=sleep_fn
-            )
-            if dismissed:
-                state = query_device_state(adb, include_ime=include_ime)
-                blocker = detect_safety_or_blocker(nodes, foreground_pkg=state.foreground_package, check_privacy=True)
+        nodes, state, blocker = _resolve_screen_blockers(
+            adb,
+            nodes,
+            state,
+            check_privacy=True,
+            auto_allow_location=auto_allow_location,
+            auto_dismiss_promo=auto_dismiss_promo and (target_pkg is not None or not primary_count),
+            expected_pkg=target_pkg or state.foreground_package,
+            include_ime=include_ime,
+            refresh_state_on_promo=True,
+            sleep_fn=sleep_fn,
+        )
         return result("acted", "ACTION_COMPLETED", nodes, blocker)
     return result("acted", "ACTION_COMPLETED", nodes, ui_phase="before_action" if nodes is not None else None)
 
@@ -523,80 +573,97 @@ def send_prompt(
     if not prompt or not prompt.strip():
         raise ValueError("prompt must be a non-empty string.")
 
+    resolved_app = app
+    fg_pkg: Optional[str] = None
+
+    def _fail(
+        reason: str,
+        message: str,
+        *,
+        status: str = "needs_agent",
+        package: Optional[str] = None,
+        use_fg_pkg: bool = True,
+        input_center: Optional[Tuple[int, int]] = None,
+        blocker: Optional[BlockerInfo] = None,
+        ui_nodes: Optional[Sequence[UiNode]] = None,
+    ) -> SendResult:
+        pkg_val = package if (package is not None or not use_fg_pkg) else fg_pkg
+        return SendResult(
+            ok=False,
+            status=status,
+            reason=reason,
+            serial=adb.serial,
+            app=resolved_app,
+            package=pkg_val,
+            ime_restored=True,
+            message=message,
+            input_center=input_center,
+            blocker=blocker,
+            ui_digest=build_ui_digest(ui_nodes) if ui_nodes is not None else [],
+            last_nodes=tuple(ui_nodes) if ui_nodes is not None else (),
+        )
+
+    def _blocker_result(
+        blocker: BlockerInfo,
+        ui_nodes: Sequence[UiNode],
+        *,
+        input_center: Optional[Tuple[int, int]] = None,
+    ) -> SendResult:
+        return _fail(
+            blocker.reason,
+            blocker.message,
+            status=blocker.status,
+            input_center=input_center,
+            blocker=blocker,
+            ui_nodes=ui_nodes,
+        )
+
     # 1. Screen wake & lockscreen check (reuse verified preflight state if provided)
     if initial_state is not None and not (wake and initial_state.wakefulness in ("Asleep", "Dozing")):
         state = initial_state
     else:
         state = preflight_device_state(adb, wake, sleep_fn)
     if state.wakefulness in ("Asleep", "Dozing"):
-        return SendResult(
-            ok=False,
-            status="needs_agent",
-            reason="SCREEN_ASLEEP",
-            serial=adb.serial,
-            app=app,
-            package=None,
-            ime_restored=True,
-            message="Device screen is asleep; pass --wake or wake/unlock device before chatting.",
+        return _fail(
+            "SCREEN_ASLEEP",
+            "Device screen is asleep; pass --wake or wake/unlock device before chatting.",
+            use_fg_pkg=False,
         )
-
     if state.locked:
-        return SendResult(
-            ok=False,
-            status="needs_agent",
-            reason="DEVICE_LOCKED",
-            serial=adb.serial,
-            app=app,
-            package=None,
-            ime_restored=True,
-            message="Lockscreen/keyguard is active; manual or Agent unlock required.",
+        return _fail(
+            "DEVICE_LOCKED",
+            "Lockscreen/keyguard is active; manual or Agent unlock required.",
+            use_fg_pkg=False,
         )
-
     if state.notification_shade_open:
-        return SendResult(
-            ok=False,
-            status="needs_agent",
-            reason="NOTIFICATION_SHADE_OPEN",
-            serial=adb.serial,
-            app=app,
+        return _fail(
+            "NOTIFICATION_SHADE_OPEN",
+            "System notification shade / control center is covering the screen; collapse it before chatting.",
             package="com.android.systemui",
-            ime_restored=True,
-            message="System notification shade / control center is covering the screen; collapse it before chatting.",
         )
 
     # 2. Foreground app verification
     fg_pkg = state.foreground_package
     if fg_pkg in NON_CHAT_SYSTEM_PACKAGES:
-        return SendResult(
-            ok=False,
-            status="needs_agent",
-            reason="WRONG_FOREGROUND_APP",
-            serial=adb.serial,
-            app=app,
-            package=fg_pkg,
-            ime_restored=True,
-            message=(
+        return _fail(
+            "WRONG_FOREGROUND_APP",
+            (
                 f"Device is currently on system/launcher package {fg_pkg!r}, not an open chat app. "
                 "Agent should open/switch to the target chat app first."
             ),
         )
 
     profile: AppProfile = resolve_profile(app, foreground_package=fg_pkg)
+    resolved_app = profile.name
     if (
         app.strip().lower() not in ("auto", "generic")
         and profile.package
         and fg_pkg
         and fg_pkg != profile.package
     ):
-        return SendResult(
-            ok=False,
-            status="needs_agent",
-            reason="WRONG_FOREGROUND_APP",
-            serial=adb.serial,
-            app=profile.name,
-            package=fg_pkg,
-            ime_restored=True,
-            message=(
+        return _fail(
+            "WRONG_FOREGROUND_APP",
+            (
                 f"Expected foreground package {profile.package!r} ({profile.display_name}), "
                 f"but found {fg_pkg!r}. Agent should open/switch to the target app first."
             ),
@@ -614,55 +681,31 @@ def send_prompt(
         try:
             nodes = _dump_nodes(adb)
         except (AdbError, ValueError) as exc:
-            return SendResult(
-                ok=False,
-                status="needs_agent",
-                reason="UI_DUMP_UNAVAILABLE",
-                serial=adb.serial,
-                app=profile.name,
-                package=fg_pkg,
-                ime_restored=True,
-                message=f"Could not inspect current UI tree before typing: {exc}",
-            )
+            return _fail("UI_DUMP_UNAVAILABLE", f"Could not inspect current UI tree before typing: {exc}")
 
-    blocker = detect_safety_or_blocker(nodes, foreground_pkg=fg_pkg, check_privacy=True)
-    if auto_allow_location and blocker is not None and blocker.reason == "PERMISSION_POPUP":
-        handled_loc, nodes = handle_location_permission_dialog(adb, nodes, sleep_fn=sleep_fn)
-        if handled_loc:
-            state = query_device_state(adb)
-            fg_pkg = state.foreground_package or fg_pkg
-            blocker = detect_safety_or_blocker(nodes, foreground_pkg=fg_pkg, check_privacy=True)
+    nodes, state, blocker = _resolve_screen_blockers(
+        adb,
+        nodes,
+        state,
+        check_privacy=True,
+        auto_allow_location=auto_allow_location,
+        auto_dismiss_promo=False,
+        sleep_fn=sleep_fn,
+    )
+    fg_pkg = state.foreground_package or fg_pkg
     if blocker is not None:
-        return SendResult(
-            ok=False,
-            status=blocker.status,
-            reason=blocker.reason,
-            serial=adb.serial,
-            app=profile.name,
-            package=fg_pkg,
-            ime_restored=True,
-            message=blocker.message,
-            blocker=blocker,
-            ui_digest=build_ui_digest(nodes),
-            last_nodes=tuple(nodes),
-        )
+        return _blocker_result(blocker, nodes)
 
     drifted_pre, expected_pkg = _inspect_nodes_package_drift(nodes, expected_pkg)
     if drifted_pre is not None:
-        return SendResult(
-            ok=False,
-            status="needs_agent",
-            reason="WRONG_FOREGROUND_APP",
-            serial=adb.serial,
-            app=profile.name,
-            package=drifted_pre,
-            ime_restored=True,
-            message=(
+        return _fail(
+            "WRONG_FOREGROUND_APP",
+            (
                 f"Visible UI contains foreign/non-target package {drifted_pre!r} alongside or instead of "
                 f"{expected_pkg or profile.display_name!r}; refusing to type while another window is covering the app."
             ),
-            ui_digest=build_ui_digest(nodes),
-            last_nodes=tuple(nodes),
+            package=drifted_pre,
+            ui_nodes=nodes,
         )
 
     if effective_profile.package is None and expected_pkg:
@@ -670,20 +713,13 @@ def send_prompt(
 
     busy_ctrl = has_active_busy_control(nodes, effective_profile)
     if busy_ctrl is not None:
-        return SendResult(
-            ok=False,
-            status="needs_agent",
-            reason="APP_BUSY_GENERATING",
-            serial=adb.serial,
-            app=profile.name,
-            package=fg_pkg,
-            ime_restored=True,
-            message=(
+        return _fail(
+            "APP_BUSY_GENERATING",
+            (
                 f"App is currently generating a reply ({busy_ctrl!r} active); "
                 "run `wait` or cancel generation before sending a new prompt."
             ),
-            ui_digest=build_ui_digest(nodes),
-            last_nodes=tuple(nodes),
+            ui_nodes=nodes,
         )
 
     # 4. Locate input target (including Doubao voice->text mode switch & promo overlay recovery)
@@ -695,19 +731,7 @@ def send_prompt(
         if dismissed:
             blocker = detect_safety_or_blocker(nodes, foreground_pkg=fg_pkg, check_privacy=True)
             if blocker is not None:
-                return SendResult(
-                    ok=False,
-                    status=blocker.status,
-                    reason=blocker.reason,
-                    serial=adb.serial,
-                    app=profile.name,
-                    package=fg_pkg,
-                    ime_restored=True,
-                    message=blocker.message,
-                    blocker=blocker,
-                    ui_digest=build_ui_digest(nodes),
-                    last_nodes=tuple(nodes),
-                )
+                return _blocker_result(blocker, nodes)
             kind, target = find_input_target(nodes, effective_profile)
     switched = kind == "switch_to_text"
     in_outer_ime_session = bool(getattr(adb, "in_adb_ime_session", False))
@@ -727,66 +751,31 @@ def send_prompt(
             try:
                 nodes = _dump_nodes(adb)
             except (AdbError, ValueError) as exc:
-                return SendResult(
-                    ok=False,
-                    status="needs_agent",
-                    reason="UI_DUMP_UNAVAILABLE",
-                    serial=adb.serial,
-                    app=profile.name,
-                    package=fg_pkg,
-                    ime_restored=True,
-                    message=f"UI dump failed after tapping '文本输入': {exc}",
-                )
+                return _fail("UI_DUMP_UNAVAILABLE", f"UI dump failed after tapping '文本输入': {exc}")
             blocker = detect_safety_or_blocker(nodes, foreground_pkg=fg_pkg, check_privacy=True)
             if blocker is not None:
-                return SendResult(
-                    ok=False,
-                    status=blocker.status,
-                    reason=blocker.reason,
-                    serial=adb.serial,
-                    app=profile.name,
-                    package=fg_pkg,
-                    ime_restored=True,
-                    message=blocker.message,
-                    blocker=blocker,
-                    ui_digest=build_ui_digest(nodes),
-                    last_nodes=tuple(nodes),
-                )
+                return _blocker_result(blocker, nodes)
             kind, target = find_input_target(nodes, effective_profile)
 
         if kind != "input" or target is None:
-            return SendResult(
-                ok=False,
-                status="needs_agent",
-                reason="INPUT_NOT_FOUND",
-                serial=adb.serial,
-                app=profile.name,
-                package=fg_pkg,
-                ime_restored=True,
-                message="No chat input box found on current screen; Agent should navigate to a ready chat page first.",
-                ui_digest=build_ui_digest(nodes),
-                last_nodes=tuple(nodes),
+            return _fail(
+                "INPUT_NOT_FOUND",
+                "No chat input box found on current screen; Agent should navigate to a ready chat page first.",
+                ui_nodes=nodes,
             )
 
         # 5. Guard against ADB_INPUT_B64 append-to-draft pitfall
         is_empty, existing_text = inspect_input_emptiness(target, effective_profile)
         if not is_empty and not allow_append:
-            return SendResult(
-                ok=False,
-                status="needs_agent",
-                reason="NON_EMPTY_INPUT",
-                serial=adb.serial,
-                app=profile.name,
-                package=fg_pkg,
-                ime_restored=True,
-                message=(
+            return _fail(
+                "NON_EMPTY_INPUT",
+                (
                     f"Input box already contains text ({existing_text[:50]!r}); "
                     "ADB_INPUT_B64 appends rather than overwrites. Agent should open a new chat, "
                     "clear the draft, or pass --allow-append intentionally."
                 ),
                 input_center=target.center,
-                ui_digest=build_ui_digest(nodes),
-                last_nodes=tuple(nodes),
+                ui_nodes=nodes,
             )
 
         baseline_texts, _ = extract_conversation_texts(nodes, profile=effective_profile)
@@ -800,9 +789,7 @@ def send_prompt(
             cur_norm = _norm_text(cur_txt)
             if not cur_norm:
                 return False
-            head_probe = prompt_norm[:12]
-            tail_probe = prompt_norm[-12:]
-            return (head_probe in cur_norm) or (tail_probe in cur_norm)
+            return (prompt_norm[:12] in cur_norm) or (prompt_norm[-12:] in cur_norm)
 
         def _input_failed_to_land(candidate: UiNode) -> bool:
             if "EditText" not in candidate.cls or candidate.password:
@@ -812,59 +799,52 @@ def send_prompt(
                 return True
             if allow_append and not is_empty and cur_txt == existing_text:
                 return True
-            if not _prompt_matches_edit_text(cur_txt):
-                return True
-            return False
+            return not _prompt_matches_edit_text(cur_txt)
 
         def _check_post_type_drift(cur_nodes: List[UiNode], stage: str) -> Optional[SendResult]:
             nonlocal latest_state
             current_state = query_device_state(adb)
             latest_state = current_state
             if current_state.notification_shade_open:
-                return SendResult(
-                    ok=False,
-                    status="needs_agent",
-                    reason="NOTIFICATION_SHADE_OPEN",
-                    serial=adb.serial,
-                    app=profile.name,
+                return _fail(
+                    "NOTIFICATION_SHADE_OPEN",
+                    f"System notification shade opened {stage}.",
                     package="com.android.systemui",
-                    ime_restored=True,
-                    message=f"System notification shade opened {stage}.",
                     input_center=input_xy,
-                    ui_digest=build_ui_digest(cur_nodes),
-                    last_nodes=tuple(cur_nodes),
+                    ui_nodes=cur_nodes,
                 )
             cur_fg = current_state.foreground_package
             if cur_fg in NON_CHAT_SYSTEM_PACKAGES or (expected_pkg and cur_fg and cur_fg != expected_pkg):
-                return SendResult(
-                    ok=False,
-                    status="needs_agent",
-                    reason="WRONG_FOREGROUND_APP",
-                    serial=adb.serial,
-                    app=profile.name,
+                return _fail(
+                    "WRONG_FOREGROUND_APP",
+                    f"Foreground app drifted from {expected_pkg or fg_pkg!r} to {cur_fg!r} {stage}.",
                     package=cur_fg,
-                    ime_restored=True,
-                    message=f"Foreground app drifted from {expected_pkg or fg_pkg!r} to {cur_fg!r} {stage}.",
+                    use_fg_pkg=False,
                     input_center=input_xy,
-                    ui_digest=build_ui_digest(cur_nodes),
-                    last_nodes=tuple(cur_nodes),
+                    ui_nodes=cur_nodes,
                 )
             drifted, _ = _inspect_nodes_package_drift(cur_nodes, expected_pkg)
             if drifted is not None:
-                return SendResult(
-                    ok=False,
-                    status="needs_agent",
-                    reason="WRONG_FOREGROUND_APP",
-                    serial=adb.serial,
-                    app=profile.name,
+                return _fail(
+                    "WRONG_FOREGROUND_APP",
+                    f"Foreground app drifted away from {expected_pkg or fg_pkg!r} to {drifted!r} {stage}.",
                     package=drifted,
-                    ime_restored=True,
-                    message=f"Foreground app drifted away from {expected_pkg or fg_pkg!r} to {drifted!r} {stage}.",
                     input_center=input_xy,
-                    ui_digest=build_ui_digest(cur_nodes),
-                    last_nodes=tuple(cur_nodes),
+                    ui_nodes=cur_nodes,
                 )
             return None
+
+        def _verify_typed_nodes(
+            cur_nodes: List[UiNode], stage: str
+        ) -> Tuple[Optional[SendResult], Optional[str], Optional[UiNode]]:
+            blk = detect_safety_or_blocker(cur_nodes, foreground_pkg=fg_pkg, check_privacy=True)
+            if blk is not None:
+                return _blocker_result(blk, cur_nodes, input_center=input_xy), None, None
+            drift = _check_post_type_drift(cur_nodes, stage)
+            if drift is not None:
+                return drift, None, None
+            t_kind, t_edit = find_input_target(cur_nodes, effective_profile, allow_draft_textview=False)
+            return None, t_kind, t_edit
 
         # 6. Fast path: zero-IME-switch ACTION_SET_TEXT via on-device DroidUiAgent when available.
         # Self-verifying: requires exact prompt landing + enabled Send button + zero drift/blockers;
@@ -890,30 +870,9 @@ def send_prompt(
                         prompt, bounds=edit_target.bounds, include_tree=True
                     )
                     if ok_set and set_nodes:
-                        blk_fast = detect_safety_or_blocker(
-                            set_nodes, foreground_pkg=fg_pkg, check_privacy=True
-                        )
-                        if blk_fast is not None:
-                            return SendResult(
-                                ok=False,
-                                status=blk_fast.status,
-                                reason=blk_fast.reason,
-                                serial=adb.serial,
-                                app=profile.name,
-                                package=fg_pkg,
-                                ime_restored=True,
-                                message=blk_fast.message,
-                                input_center=input_xy,
-                                blocker=blk_fast,
-                                ui_digest=build_ui_digest(set_nodes),
-                                last_nodes=tuple(set_nodes),
-                            )
-                        drift_fast = _check_post_type_drift(set_nodes, "after agent set_text")
-                        if drift_fast is not None:
-                            return drift_fast
-                        pk_fast, pe_fast = find_input_target(
-                            set_nodes, effective_profile, allow_draft_textview=False
-                        )
+                        err_fast, pk_fast, pe_fast = _verify_typed_nodes(set_nodes, "after agent set_text")
+                        if err_fast is not None:
+                            return err_fast
                         landed_ok = (
                             pk_fast == "input"
                             and pe_fast is not None
@@ -951,61 +910,22 @@ def send_prompt(
             try:
                 typed_nodes = _dump_nodes(adb)
             except (AdbError, ValueError) as exc:
-                return SendResult(
-                    ok=False,
-                    status="needs_agent",
-                    reason="UI_DUMP_UNAVAILABLE",
-                    serial=adb.serial,
-                    app=profile.name,
-                    package=fg_pkg,
-                    ime_restored=True,
-                    message=f"Could not dump UI XML to verify prompt input after typing: {exc}",
+                return _fail(
+                    "UI_DUMP_UNAVAILABLE",
+                    f"Could not dump UI XML to verify prompt input after typing: {exc}",
                     input_center=input_xy,
                 )
 
-            blocker = detect_safety_or_blocker(typed_nodes, foreground_pkg=fg_pkg, check_privacy=True)
-            if blocker is not None:
-                return SendResult(
-                    ok=False,
-                    status=blocker.status,
-                    reason=blocker.reason,
-                    serial=adb.serial,
-                    app=profile.name,
-                    package=fg_pkg,
-                    ime_restored=True,
-                    message=blocker.message,
-                    input_center=input_xy,
-                    blocker=blocker,
-                    ui_digest=build_ui_digest(typed_nodes),
-                    last_nodes=tuple(typed_nodes),
-                )
-
-            drift_res = _check_post_type_drift(typed_nodes, "after tapping input")
-            if drift_res is not None:
-                return drift_res
-
-            # Verify text actually landed in an EditText (using `allow_draft_textview=False` so static
-            # bottom disclaimer/reply TextViews are never mistaken for typed input if the box vanished).
-            post_kind, post_edit = find_input_target(typed_nodes, effective_profile, allow_draft_textview=False)
+            err_post, post_kind, post_edit = _verify_typed_nodes(typed_nodes, "after tapping input")
+            if err_post is not None:
+                return err_post
             if post_kind != "input" or post_edit is None:
                 msg = (
                     "Input bar reverted to voice mode instead of accepting text focus."
                     if post_kind == "switch_to_text"
                     else "Input box disappeared or could not be verified in XML after typing; refusing unverified action."
                 )
-                return SendResult(
-                    ok=False,
-                    status="needs_agent",
-                    reason="INPUT_NOT_ACCEPTED",
-                    serial=adb.serial,
-                    app=profile.name,
-                    package=fg_pkg,
-                    ime_restored=True,
-                    message=msg,
-                    input_center=input_xy,
-                    ui_digest=build_ui_digest(typed_nodes),
-                    last_nodes=tuple(typed_nodes),
-                )
+                return _fail("INPUT_NOT_ACCEPTED", msg, input_center=input_xy, ui_nodes=typed_nodes)
 
             if _input_failed_to_land(post_edit):
                 # Only retry-tap if the post-tap target is still empty/placeholder (or unchanged existing_text
@@ -1014,21 +934,14 @@ def send_prompt(
                 post_empty, post_txt = inspect_input_emptiness(post_edit, effective_profile)
                 safe_to_retry = post_empty or (allow_append and not is_empty and post_txt == existing_text)
                 if not safe_to_retry:
-                    return SendResult(
-                        ok=False,
-                        status="needs_agent",
-                        reason="INPUT_NOT_ACCEPTED",
-                        serial=adb.serial,
-                        app=profile.name,
-                        package=fg_pkg,
-                        ime_restored=True,
-                        message=(
+                    return _fail(
+                        "INPUT_NOT_ACCEPTED",
+                        (
                             f"Focused EditText contains unexpected pre-filled text ({post_txt[:40]!r}) "
                             "unrelated to prompt; refusing to append or send."
                         ),
                         input_center=input_xy,
-                        ui_digest=build_ui_digest(typed_nodes),
-                        last_nodes=tuple(typed_nodes),
+                        ui_nodes=typed_nodes,
                     )
 
                 input_xy = post_edit.center
@@ -1039,57 +952,25 @@ def send_prompt(
                 try:
                     typed_nodes = _dump_nodes(adb)
                 except (AdbError, ValueError) as exc:
-                    return SendResult(
-                        ok=False,
-                        status="needs_agent",
-                        reason="UI_DUMP_UNAVAILABLE",
-                        serial=adb.serial,
-                        app=profile.name,
-                        package=fg_pkg,
-                        ime_restored=True,
-                        message=f"Could not dump UI XML after retry typing: {exc}",
+                    return _fail(
+                        "UI_DUMP_UNAVAILABLE",
+                        f"Could not dump UI XML after retry typing: {exc}",
                         input_center=input_xy,
                     )
 
-                blocker = detect_safety_or_blocker(typed_nodes, foreground_pkg=fg_pkg, check_privacy=True)
-                if blocker is not None:
-                    return SendResult(
-                        ok=False,
-                        status=blocker.status,
-                        reason=blocker.reason,
-                        serial=adb.serial,
-                        app=profile.name,
-                        package=fg_pkg,
-                        ime_restored=True,
-                        message=blocker.message,
-                        input_center=input_xy,
-                        blocker=blocker,
-                        ui_digest=build_ui_digest(typed_nodes),
-                        last_nodes=tuple(typed_nodes),
-                    )
-
-                retry_drift = _check_post_type_drift(typed_nodes, "after retry typing")
-                if retry_drift is not None:
-                    return retry_drift
-
-                retry_kind, retry_edit = find_input_target(typed_nodes, effective_profile, allow_draft_textview=False)
+                err_retry, retry_kind, retry_edit = _verify_typed_nodes(typed_nodes, "after retry typing")
+                if err_retry is not None:
+                    return err_retry
                 if retry_kind != "input" or retry_edit is None or _input_failed_to_land(retry_edit):
-                    return SendResult(
-                        ok=False,
-                        status="needs_agent",
-                        reason="INPUT_NOT_ACCEPTED",
-                        serial=adb.serial,
-                        app=profile.name,
-                        package=fg_pkg,
-                        ime_restored=True,
-                        message=(
+                    return _fail(
+                        "INPUT_NOT_ACCEPTED",
+                        (
                             "Input box did not accept ADB_INPUT_B64 broadcast after retry; "
                             "check that ADBKeyboard is enabled (`ime enable com.android.adbkeyboard/.AdbIME`) "
                             "and no overlay is stealing focus."
                         ),
                         input_center=input_xy,
-                        ui_digest=build_ui_digest(typed_nodes),
-                        last_nodes=tuple(typed_nodes),
+                        ui_nodes=typed_nodes,
                     )
 
         assert typed_nodes is not None
@@ -1111,21 +992,14 @@ def send_prompt(
 
         send_btn = find_send_button(typed_nodes, effective_profile)
         if send_btn is None:
-            return SendResult(
-                ok=False,
-                status="needs_agent",
-                reason="SEND_BUTTON_NOT_FOUND",
-                serial=adb.serial,
-                app=profile.name,
-                package=fg_pkg,
-                ime_restored=True,
-                message=(
+            return _fail(
+                "SEND_BUTTON_NOT_FOUND",
+                (
                     "Send button did not appear in XML after Base64 input (focus may have been lost "
                     "or app uses a custom submit button); refusing blind coordinate tap."
                 ),
                 input_center=input_xy,
-                ui_digest=build_ui_digest(typed_nodes),
-                last_nodes=tuple(typed_nodes),
+                ui_nodes=typed_nodes,
             )
 
         send_xy = send_btn.center
@@ -1134,12 +1008,7 @@ def send_prompt(
             # (e.g. starting screenrecord) so the `ADB Keyboard {ON}` banner never enters video.
             session.close()
             if not used_agent_set_text:
-                dismiss_fn = getattr(adb, "dismiss_soft_keyboard_if_shown", None)
-                if callable(dismiss_fn):
-                    sleep_fn(0.2)
-                    kb_state = dismiss_fn(sleep_fn=sleep_fn)
-                    if hasattr(kb_state, "full_soft_keyboard_shown"):
-                        keyboard_hidden = not bool(kb_state.full_soft_keyboard_shown)
+                keyboard_hidden = _dismiss_keyboard_and_check_hidden(adb, pre_sleep=0.2, sleep_fn=sleep_fn)
                 for dump_attempt in range(2):
                     try:
                         clean_nodes = _dump_nodes(adb)
@@ -1171,20 +1040,11 @@ def send_prompt(
         keyboard_hidden = True
     elif used_agent_set_text:
         # Agent ACTION_SET_TEXT never switches IME or focuses the soft keyboard on Qwen/DeepSeek.
-        dismiss_fn = getattr(adb, "dismiss_soft_keyboard_if_shown", None)
-        if callable(dismiss_fn):
-            kb_state = dismiss_fn(sleep_fn=sleep_fn)
-            if hasattr(kb_state, "full_soft_keyboard_shown"):
-                keyboard_hidden = not bool(kb_state.full_soft_keyboard_shown)
-        else:
-            keyboard_hidden = True
+        keyboard_hidden = _dismiss_keyboard_and_check_hidden(
+            adb, default_if_missing=True, sleep_fn=sleep_fn
+        )
     elif not dismissed_before_send:
-        dismiss_fn = getattr(adb, "dismiss_soft_keyboard_if_shown", None)
-        if callable(dismiss_fn):
-            sleep_fn(0.2)
-            kb_state = dismiss_fn(sleep_fn=sleep_fn)
-            if hasattr(kb_state, "full_soft_keyboard_shown"):
-                keyboard_hidden = not bool(kb_state.full_soft_keyboard_shown)
+        keyboard_hidden = _dismiss_keyboard_and_check_hidden(adb, pre_sleep=0.2, sleep_fn=sleep_fn)
     return SendResult(
         ok=True,
         status="sent",
@@ -1301,6 +1161,36 @@ def auto_chat(
             rec_started = True
             rec_started_at = clock_fn()
 
+    def _chat_fail(
+        status: str,
+        reason: str,
+        *,
+        app_name: str,
+        package: Optional[str],
+        polls: int,
+        message: str,
+        reply_preview: str = "",
+        diagnostic_screenshot: Optional[str] = None,
+        blocker: Optional[BlockerInfo] = None,
+        ui_digest: Optional[List[Dict[str, Any]]] = None,
+    ) -> ChatResult:
+        return ChatResult(
+            ok=False,
+            status=status,
+            reason=reason,
+            serial=adb.serial,
+            app=app_name,
+            package=package,
+            ime_restored=ime_restored,
+            elapsed_sec=clock_fn() - overall_start,
+            polls=polls,
+            reply_preview=reply_preview,
+            message=message,
+            diagnostic_screenshot=diagnostic_screenshot,
+            blocker=blocker,
+            ui_digest=ui_digest if ui_digest is not None else [],
+        )
+
     try:
         send_kwargs: Dict[str, Any] = {}
         if initial_state is not None:
@@ -1330,15 +1220,11 @@ def auto_chat(
                 foreground_pkg=send_res.package,
                 sleep_fn=sleep_fn,
             )
-            return ChatResult(
-                ok=False,
-                status=send_res.status,
-                reason=send_res.reason,
-                serial=adb.serial,
-                app=send_res.app,
+            return _chat_fail(
+                send_res.status,
+                send_res.reason,
+                app_name=send_res.app,
                 package=send_res.package,
-                ime_restored=ime_restored,
-                elapsed_sec=clock_fn() - overall_start,
                 polls=0,
                 message=send_res.message,
                 diagnostic_screenshot=diag_saved,
@@ -1384,15 +1270,11 @@ def auto_chat(
                 foreground_pkg=diag_fg,
                 sleep_fn=sleep_fn,
             )
-            return ChatResult(
-                ok=False,
-                status=comp_res.status,
-                reason=comp_res.reason,
-                serial=adb.serial,
-                app=profile.name,
+            return _chat_fail(
+                comp_res.status,
+                comp_res.reason,
+                app_name=profile.name,
                 package=fail_pkg,
-                ime_restored=ime_restored,
-                elapsed_sec=clock_fn() - overall_start,
                 polls=comp_res.polls,
                 reply_preview=comp_res.reply_preview,
                 message=(
@@ -1429,55 +1311,39 @@ def auto_chat(
                 sleep_fn(record_tail_seconds)
             recorder.stop(verify_running=True)
 
+        def _do_capture() -> List[ScreenshotArtifact]:
+            return capture_clean(
+                adb=adb,
+                out_path=Path(out_path),
+                mode=crop_mode,
+                check_privacy=True,
+                known_nodes=known_nodes if known_nodes else None,
+                foreground_pkg=send_res.package,
+                raw_out_path=Path(raw_out_path) if raw_out_path else None,
+                scroll_pages=scroll_pages,
+                scroll_to_top=scroll_to_top,
+                max_top_swipes=max_top_swipes,
+                wake=wake,
+                dismiss_keyboard=(getattr(send_res, "keyboard_hidden", None) is not True),
+                sleep_fn=sleep_fn,
+                device_state=send_res.device_state,
+            )
+
         try:
             if recorder is not None:
                 with ThreadPoolExecutor(max_workers=1) as pull_pool:
                     pull_future = pull_pool.submit(recorder.pull_and_verify)
-                    shots = capture_clean(
-                        adb=adb,
-                        out_path=Path(out_path),
-                        mode=crop_mode,
-                        check_privacy=True,
-                        known_nodes=known_nodes if known_nodes else None,
-                        foreground_pkg=send_res.package,
-                        raw_out_path=Path(raw_out_path) if raw_out_path else None,
-                        scroll_pages=scroll_pages,
-                        scroll_to_top=scroll_to_top,
-                        max_top_swipes=max_top_swipes,
-                        wake=wake,
-                        dismiss_keyboard=(getattr(send_res, "keyboard_hidden", None) is not True),
-                        sleep_fn=sleep_fn,
-                        device_state=send_res.device_state,
-                    )
+                    shots = _do_capture()
                     pull_future.result()
                 rec_succeeded = True
             else:
-                shots = capture_clean(
-                    adb=adb,
-                    out_path=Path(out_path),
-                    mode=crop_mode,
-                    check_privacy=True,
-                    known_nodes=known_nodes if known_nodes else None,
-                    foreground_pkg=send_res.package,
-                    raw_out_path=Path(raw_out_path) if raw_out_path else None,
-                    scroll_pages=scroll_pages,
-                    scroll_to_top=scroll_to_top,
-                    max_top_swipes=max_top_swipes,
-                    wake=wake,
-                    dismiss_keyboard=(getattr(send_res, "keyboard_hidden", None) is not True),
-                    sleep_fn=sleep_fn,
-                    device_state=send_res.device_state,
-                )
+                shots = _do_capture()
         except PrivacyBlockedError as exc:
-            return ChatResult(
-                ok=False,
-                status="blocked",
-                reason=exc.blocker.reason,
-                serial=adb.serial,
-                app=profile.name,
+            return _chat_fail(
+                "blocked",
+                exc.blocker.reason,
+                app_name=profile.name,
                 package=send_res.package,
-                ime_restored=ime_restored,
-                elapsed_sec=clock_fn() - overall_start,
                 polls=comp_res.polls,
                 message=exc.blocker.message,
                 blocker=exc.blocker,
@@ -1490,15 +1356,11 @@ def auto_chat(
                 "PRIVACY_CHECK_UNVERIFIABLE",
                 "IME_KEYBOARD_OCCLUDING",
             ):
-                return ChatResult(
-                    ok=False,
-                    status="needs_agent",
-                    reason=exc.code,
-                    serial=adb.serial,
-                    app=profile.name,
+                return _chat_fail(
+                    "needs_agent",
+                    exc.code,
+                    app_name=profile.name,
                     package=send_res.package,
-                    ime_restored=ime_restored,
-                    elapsed_sec=clock_fn() - overall_start,
                     polls=comp_res.polls,
                     reply_preview=comp_res.reply_preview,
                     message=exc.message,

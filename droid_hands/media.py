@@ -16,7 +16,7 @@ from PIL import Image
 from .adb import AdbClient, AdbError, dump_ui_nodes, get_active_agent
 from .agent_client import AgentError
 from .apps import GENERIC_PROFILE, AppProfile, resolve_profile
-from .completion import MEDIA_READY_LABELS, detect_media_failure, find_media_image_nodes
+from .media_completion import MEDIA_READY_LABELS, detect_media_failure, find_media_image_nodes
 from .screenshot import capture_clean
 from .xml_ui import UiNode, detect_safety_or_blocker, find_input_target
 

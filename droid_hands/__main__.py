@@ -9,7 +9,8 @@ from typing import Any, Dict, List, Optional
 from .adb import AdbClient, AdbError, dump_ui_nodes, find_adb_binary, preflight_device_state, resolve_serial
 from .apps import PROFILES_BY_NAME, resolve_profile
 from .chat import auto_chat, inspection_fields, perform_agent_action, send_prompt
-from .completion import CompletionConfig, wait_for_completion, wait_for_media_completion
+from .completion import CompletionConfig, wait_for_completion
+from .media_completion import wait_for_media_completion
 from .media import capture_image_result
 from .screenrecord import DEFAULT_RECORD_BIT_RATE, VALID_RECORD_BACKENDS, record_screen
 from .screenshot import VALID_CROP_MODES, PrivacyBlockedError, capture_clean, crop_clean_file

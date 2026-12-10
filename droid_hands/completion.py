@@ -27,33 +27,6 @@ from .xml_ui import (
 )
 
 
-MEDIA_BUSY_SUBSTRINGS: Tuple[str, ...] = (
-    "正在生成",
-    "正在绘制",
-    "绘制中",
-    "生成中",
-    "图片生成中",
-    "正在创作",
-    "思考中",
-)
-MEDIA_FAILURE_SUBSTRINGS: Tuple[str, ...] = (
-    "生成失败，请稍后重试",
-    "当前内容无法生成",
-    "内容无法生成",
-    "图片生成失败",
-    "绘制失败",
-    "无法生成图片",
-    "生成失败",
-)
-MEDIA_READY_LABELS = frozenset({
-    "变高清",
-    "局部改图",
-    "图片改字",
-    "扩图",
-    "保存原图",
-    "下载原图",
-})
-
 _BUSY_BADGE_ALLOWED_COMMA_RE = re.compile(r"，\s*(请稍|预计|大约|约需)")
 _MD_LINE_PREFIX_RE = re.compile(r"^(?:#{1,6}\s+|[0-9]{1,3}[.、）)]\s*|[-*+•·]\s+|>\s*)")
 _MD_TABLE_SEP_LINE_RE = re.compile(r"^\s*\|?(?:\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?\s*$")
@@ -858,331 +831,98 @@ def _inspect_nodes_package_drift(
     return None, app_pkgs[0]
 
 
-def find_media_image_nodes(
-    nodes: Sequence[UiNode],
+def _comp_fail(
+    reason: str,
     *,
-    expected_pkg: Optional[str] = None,
-    min_width: int = 320,
-    min_height: int = 320,
-) -> List[UiNode]:
-    """Locate visible generated-image containers inside the chat viewport, newest/bottom-most first."""
-    scored: List[Tuple[int, int, UiNode]] = []
-    for n in nodes or ():
-        if not n.is_visible or not _node_allowed_for_chat(n, expected_pkg):
-            continue
-        w, h = n.width, n.height
-        if w < min_width or h < min_height:
-            continue
-        if n.y1 < 200 or n.y2 > 1940:
-            continue
-        if w > 1030 and h > 1400:
-            continue
-        cls = n.cls or ""
-        txt = (n.text or "").strip()
-        if "ImageView" not in cls and not (n.clickable and len(txt) <= 12):
-            continue
-        scored.append((n.y2, w * h, n))
-    scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
-    return [item[2] for item in scored]
-
-
-def _find_prompt_bubble_bottom(
-    nodes: Sequence[UiNode],
-    prompt: Optional[str],
-    expected_pkg: Optional[str] = None,
-) -> Optional[int]:
-    """Return the bottom y2 of the lowest visible chat node echoing `prompt`, or None."""
-    norm_prompt = _norm_text(prompt or "")
-    if len(norm_prompt) < 6:
-        return None
-    min_match_len = min(12, len(norm_prompt))
-    bottom_y: Optional[int] = None
-    for n in nodes or ():
-        if not n.is_visible or not _node_allowed_for_chat(n, expected_pkg):
-            continue
-        if "EditText" in (n.cls or "") or n.y1 < 180 or n.y2 > 1960:
-            continue
-        raw = (n.text or "").strip()
-        if not raw:
-            continue
-        norm_cand = _norm_text(raw)
-        if len(norm_cand) < min_match_len:
-            continue
-        if _is_prompt_echo(norm_cand, norm_prompt):
-            if bottom_y is None or n.y2 > bottom_y:
-                bottom_y = n.y2
-    return bottom_y
-
-
-def _is_vertical_shift_of_baseline(
-    cur_media: Sequence[UiNode],
-    baseline_media: Sequence[UiNode],
-) -> bool:
-    """
-    Detect when visible media containers are solely prior-turn containers shifted upward by a
-    new user message bubble (same width/x-alignment/height, strictly smaller or equal y1).
-    """
-    if not cur_media or not baseline_media or len(cur_media) > len(baseline_media):
-        return False
-    for cm in cur_media:
-        matched = False
-        for bm in baseline_media:
-            if (
-                cm.short_cls == bm.short_cls
-                and abs(cm.x1 - bm.x1) <= 8
-                and abs(cm.x2 - bm.x2) <= 8
-                and abs(cm.height - bm.height) <= 10
-                and cm.y1 <= bm.y1
-            ):
-                matched = True
-                break
-        if not matched:
-            return False
-    return True
-
-
-def _evaluate_media_turn_readiness(
-    nodes: Sequence[UiNode],
-    *,
-    profile: AppProfile,
-    expected_pkg: Optional[str] = None,
-    prompt: Optional[str] = None,
-    baseline_media_nodes: Sequence[UiNode] = (),
-) -> Tuple[List[UiNode], bool, bool, bool, bool, Optional[int]]:
-    """
-    Evaluate geometric readiness of the newest generated image in the current viewport.
-
-    Returns:
-      `(fresh_media_nodes, has_ready_on_newest, has_done_below_newest,
-        has_done_below_prompt, only_shifted_baseline, prompt_anchor_y)`
-    """
-    all_media = find_media_image_nodes(nodes, expected_pkg=expected_pkg)
-    prompt_anchor_y = _find_prompt_bubble_bottom(nodes, prompt, expected_pkg=expected_pkg)
-    if prompt_anchor_y is not None:
-        fresh_media = [m for m in all_media if m.y2 > prompt_anchor_y + 20]
-    else:
-        fresh_media = list(all_media)
-
-    only_shifted_baseline = (
-        bool(baseline_media_nodes)
-        and (
-            (prompt_anchor_y is not None and not fresh_media)
-            or (prompt_anchor_y is None and _is_vertical_shift_of_baseline(fresh_media, baseline_media_nodes))
-        )
-    )
-
-    newest = fresh_media[0] if fresh_media else None
-    min_y_for_prompt = (prompt_anchor_y - 20) if prompt_anchor_y is not None else 200
-    done_descs = set(profile.done_descs)
-    done_texts = set(profile.done_texts)
-
-    has_ready_on_newest = False
-    has_done_below_newest = False
-    has_done_below_prompt = False
-
-    for n in nodes or ():
-        if not n.is_visible or not _node_allowed_for_chat(n, expected_pkg):
-            continue
-        if n.y1 < 200 or n.y2 > 2020:
-            continue
-        t = (n.text or "").strip()
-        d = (n.desc or "").strip()
-
-        if newest is not None and (t in MEDIA_READY_LABELS or d in MEDIA_READY_LABELS):
-            if n.y1 >= max(min_y_for_prompt, newest.y1 - 40) and n.y1 <= newest.y2 + 140:
-                has_ready_on_newest = True
-
-        is_done_marker = (d in done_descs) or (t in done_texts)
-        if is_done_marker:
-            if prompt_anchor_y is not None and n.y1 >= min_y_for_prompt:
-                has_done_below_prompt = True
-            if newest is not None and n.y1 >= max(min_y_for_prompt, newest.y2 - 120):
-                has_done_below_newest = True
-
-    return (
-        fresh_media,
-        has_ready_on_newest,
-        has_done_below_newest,
-        has_done_below_prompt,
-        only_shifted_baseline,
-        prompt_anchor_y,
+    status: str = "needs_agent",
+    elapsed_sec: float = 0.0,
+    polls: int = 0,
+    message: str = "",
+    reply_preview: str = "",
+    reply_texts: Tuple[str, ...] = (),
+    blocker: Optional[BlockerInfo] = None,
+    ui_nodes: Optional[Sequence[UiNode]] = None,
+    observed_package: Optional[str] = None,
+) -> CompletionResult:
+    return CompletionResult(
+        ok=False,
+        status=status,
+        reason=reason,
+        elapsed_sec=elapsed_sec,
+        polls=polls,
+        reply_preview=reply_preview,
+        reply_texts=reply_texts,
+        message=message,
+        blocker=blocker,
+        ui_digest=build_ui_digest(ui_nodes) if ui_nodes is not None else [],
+        last_nodes=tuple(ui_nodes) if ui_nodes is not None else (),
+        observed_package=observed_package,
     )
 
 
-def _media_snapshot(
-    nodes: Sequence[UiNode],
-    expected_pkg: Optional[str] = None,
-) -> Tuple[Tuple[Tuple[str, Tuple[int, int, int, int]], ...], bool, Tuple[str, ...]]:
-    """Compact signature of visible media containers, action chips, and tail text."""
-    media_nodes = find_media_image_nodes(nodes, expected_pkg=expected_pkg)
-    media_sig = tuple((n.short_id or n.short_cls, n.bounds) for n in media_nodes[:6])
-    has_ready_label = any(
-        n.is_visible
-        and _node_allowed_for_chat(n, expected_pkg)
-        and 200 <= n.y1 <= 1980
-        and ((n.text or "").strip() in MEDIA_READY_LABELS or (n.desc or "").strip() in MEDIA_READY_LABELS)
-        for n in (nodes or ())
-    )
-    tail_texts: List[str] = []
-    for n in nodes or ():
-        if not n.is_visible or not _node_allowed_for_chat(n, expected_pkg):
-            continue
-        if "EditText" in (n.cls or "") or n.y1 < 220 or n.y2 > 1950:
-            continue
-        t = (n.text or "").strip()
-        if len(t) >= 2:
-            tail_texts.append(t[:40])
-    return media_sig, has_ready_label, tuple(tail_texts[-6:])
-
-
-def _media_busy_reason(
-    nodes: Sequence[UiNode],
-    profile: AppProfile,
-    expected_pkg: Optional[str] = None,
-) -> Optional[str]:
-    ctrl = has_active_busy_control(nodes, profile, expected_pkg=expected_pkg)
-    if ctrl:
-        return ctrl
-    for n in nodes or ():
-        if not n.is_visible or not _node_allowed_for_chat(n, expected_pkg):
-            continue
-        if n.y1 < 220 or n.y2 > 1980 or "EditText" in (n.cls or ""):
-            continue
-        badge = _is_busy_status_badge(n.text, profile)
-        if badge:
-            return badge
-        t = (n.text or "").strip()
-        if t and len(t) <= 36 and "\n" not in t:
-            for sub in MEDIA_BUSY_SUBSTRINGS:
-                if sub in t:
-                    return sub
-    return None
-
-
-def _collect_media_failure_hits(
-    nodes: Sequence[UiNode],
-    *,
-    expected_pkg: Optional[str] = None,
-    prompt_norm: str = "",
-) -> List[str]:
-    hits: List[str] = []
-    for n in nodes or ():
-        if not n.is_visible or not _node_allowed_for_chat(n, expected_pkg):
-            continue
-        if n.y1 < 200 or n.y2 > 1980 or "EditText" in (n.cls or ""):
-            continue
-        raw = (n.text or "").strip()
-        if not raw or len(raw) > 64 or "\n" in raw:
-            continue
-        if prompt_norm and _norm_text(raw) in prompt_norm:
-            continue
-        for sub in MEDIA_FAILURE_SUBSTRINGS:
-            if sub in raw:
-                hits.append(raw)
-                break
-    return hits
-
-
-def detect_media_failure(
-    nodes: Sequence[UiNode],
-    *,
-    expected_pkg: Optional[str] = None,
-    prompt: Optional[str] = None,
-    baseline_nodes: Sequence[UiNode] = (),
-    baseline_failure_counts: Optional[Counter] = None,
-) -> Optional[str]:
-    """
-    Detect an in-chat image generation failure placeholder or safety refusal
-    (e.g. `生成失败，请稍后重试`, `当前内容无法生成，请修改后重试`), subtracting any
-    stale failure cards already present in `baseline_nodes`.
-    """
-    prompt_norm = _norm_text(prompt or "")
-    cur_hits = _collect_media_failure_hits(nodes, expected_pkg=expected_pkg, prompt_norm=prompt_norm)
-    if not cur_hits:
-        return None
-    if baseline_failure_counts is not None:
-        base_counts = Counter(baseline_failure_counts)
-    elif baseline_nodes:
-        base_counts = Counter(
-            _collect_media_failure_hits(baseline_nodes, expected_pkg=expected_pkg, prompt_norm=prompt_norm)
-        )
-    else:
-        base_counts = None
-    if base_counts:
-        novel_hits: List[str] = []
-        for h in cur_hits:
-            if base_counts[h] > 0:
-                base_counts[h] -= 1
-            else:
-                novel_hits.append(h)
-        cur_hits = novel_hits
-    return cur_hits[-1] if cur_hits else None
-
-
-def _probe_media_below_fold(
+def _poll_dump_nodes(
     adb: AdbClient,
+    prefetched_nodes: Optional[List[UiNode]],
     *,
-    expected_pkg: Optional[str],
-    profile: AppProfile,
-    prompt: Optional[str],
-    baseline_nodes: Sequence[UiNode],
-    baseline_media_sig: Tuple[Tuple[str, Tuple[int, int, int, int]], ...],
-    baseline_tail_texts: Tuple[str, ...],
-    baseline_done_count: int,
+    state: DeviceStateSnapshot,
+    last_nodes: Sequence[UiNode],
+    consecutive_dump_errors: int,
+    max_errors: int,
+    wake: bool,
     sleep_fn: Callable[[float], None],
-) -> Tuple[str, Optional[str], List[UiNode]]:
-    """
-    Scroll down once to uncover a generated image or action toolbar pushed below the fold
-    by a long prompt bubble. Returns `(status, detail, scrolled_nodes)` where `status` is
-    one of `"ready"`, `"failed"`, `"busy"`, or `"none"`.
-    """
-    swipe_fn = getattr(adb, "swipe", None)
-    if not callable(swipe_fn):
-        return "none", None, []
+    clock_fn: Callable[[], float],
+    start_ts: float,
+    polls: int,
+) -> Tuple[
+    Optional[List[UiNode]],
+    Optional[List[UiNode]],
+    int,
+    bool,
+    DeviceStateSnapshot,
+    Optional[CompletionResult],
+]:
+    """Fetch UI nodes (reusing any prefetched agent snapshot) and handle dump errors/screen checks."""
     try:
-        swipe_fn(540, 1700, 540, 620, duration_ms=420)
-        sleep_fn(0.5)
-        scrolled_nodes = _dump_nodes(adb)
-    except (AdbError, ValueError):
-        return "none", None, []
-    if not scrolled_nodes:
-        return "none", None, []
-
-    busy_ctrl = has_active_busy_control(scrolled_nodes, profile, expected_pkg=expected_pkg)
-    media_nodes = find_media_image_nodes(scrolled_nodes, expected_pkg=expected_pkg)
-    cur_media_sig, has_ready_label, cur_tail_texts = _media_snapshot(scrolled_nodes, expected_pkg=expected_pkg)
-    done_now = count_done_markers(scrolled_nodes, profile=profile, expected_pkg=expected_pkg)
-    media_changed = bool(media_nodes) and (
-        not baseline_media_sig
-        or cur_media_sig != baseline_media_sig
-        or (bool(cur_tail_texts) and cur_tail_texts != baseline_tail_texts)
-    )
-    already_finished = (
-        has_ready_label
-        and bool(media_nodes)
-        and done_now >= 1
-        and (done_now > baseline_done_count or media_changed)
-    )
-    if busy_ctrl is not None or (_media_busy_reason(scrolled_nodes, profile, expected_pkg=expected_pkg) and not already_finished):
-        return "busy", None, scrolled_nodes
-
-    fail_text = detect_media_failure(
-        scrolled_nodes,
-        expected_pkg=expected_pkg,
-        prompt=prompt,
-        baseline_nodes=baseline_nodes,
-    )
-    if fail_text and not (has_ready_label and bool(media_nodes)):
-        return "failed", fail_text, scrolled_nodes
-
-    has_media_evidence = bool(media_nodes) or has_ready_label
-    if has_media_evidence and (
-        has_ready_label
-        or done_now > baseline_done_count
-        or (done_now >= 1 and media_changed)
-    ):
-        return "ready", "scroll_probe+media", scrolled_nodes
-    return "none", None, scrolled_nodes
+        if prefetched_nodes is not None:
+            return prefetched_nodes, None, 0, False, state, None
+        return _dump_nodes(adb), None, 0, False, state, None
+    except (AdbError, ValueError) as exc:
+        consecutive_dump_errors += 1
+        is_idle_busy = isinstance(exc, AdbError) and exc.code == "UI_DUMP_IDLE_BUSY"
+        if not is_idle_busy:
+            state = preflight_device_state(adb, wake, sleep_fn)
+            screen_err = _screen_error(state)
+            if screen_err is not None:
+                return (
+                    None,
+                    None,
+                    consecutive_dump_errors,
+                    False,
+                    state,
+                    _comp_fail(
+                        screen_err[0],
+                        elapsed_sec=clock_fn() - start_ts,
+                        polls=polls,
+                        message=screen_err[1],
+                        ui_nodes=last_nodes,
+                    ),
+                )
+        if consecutive_dump_errors >= max_errors:
+            return (
+                None,
+                None,
+                consecutive_dump_errors,
+                is_idle_busy,
+                state,
+                _comp_fail(
+                    "UI_DUMP_UNAVAILABLE",
+                    elapsed_sec=clock_fn() - start_ts,
+                    polls=polls,
+                    message=f"Repeated uiautomator dump failures ({consecutive_dump_errors}x).",
+                    ui_nodes=last_nodes,
+                ),
+            )
+        return None, None, consecutive_dump_errors, is_idle_busy, state, None
 
 
 def _preflight_completion_wait(
@@ -1201,33 +941,20 @@ def _preflight_completion_wait(
         state = preflight_device_state(adb, wake, sleep_fn)
     screen_err = _screen_error(state)
     if screen_err is not None:
-        return None, None, CompletionResult(
-            ok=False,
-            status="needs_agent",
-            reason=screen_err[0],
-            elapsed_sec=clock_fn() - start_ts,
-            polls=0,
-            message=screen_err[1],
-        )
+        return None, None, _comp_fail(screen_err[0], elapsed_sec=clock_fn() - start_ts, message=screen_err[1])
 
     if state.notification_shade_open:
-        return None, None, CompletionResult(
-            ok=False,
-            status="needs_agent",
-            reason="NOTIFICATION_SHADE_OPEN",
+        return None, None, _comp_fail(
+            "NOTIFICATION_SHADE_OPEN",
             elapsed_sec=clock_fn() - start_ts,
-            polls=0,
             message="System notification shade / control center is covering the screen; collapse it before waiting.",
         )
 
     eff_fg = state.foreground_package or foreground_pkg
     if eff_fg in NON_CHAT_SYSTEM_PACKAGES:
-        return None, None, CompletionResult(
-            ok=False,
-            status="needs_agent",
-            reason="WRONG_FOREGROUND_APP",
+        return None, None, _comp_fail(
+            "WRONG_FOREGROUND_APP",
             elapsed_sec=clock_fn() - start_ts,
-            polls=0,
             message=(
                 f"Device is currently on system/launcher package {eff_fg!r}, not an open chat app. "
                 "Agent should open/switch to the target chat app first."
@@ -1235,12 +962,9 @@ def _preflight_completion_wait(
             observed_package=eff_fg,
         )
     if profile.package and eff_fg and eff_fg != profile.package:
-        return None, None, CompletionResult(
-            ok=False,
-            status="needs_agent",
-            reason="WRONG_FOREGROUND_APP",
+        return None, None, _comp_fail(
+            "WRONG_FOREGROUND_APP",
             elapsed_sec=clock_fn() - start_ts,
-            polls=0,
             message=(
                 f"Expected foreground package {profile.package!r} ({profile.display_name}), "
                 f"but found {eff_fg!r}."
@@ -1265,30 +989,40 @@ def _validate_poll_screen_and_blockers(
     auto_allow_location: bool = True,
 ) -> Tuple[DeviceStateSnapshot, Optional[str], Optional[CompletionResult], List[UiNode]]:
     cur_nodes = list(nodes)
+
+    def _poll_err(
+        reason: str,
+        message: str,
+        *,
+        status: str = "needs_agent",
+        blocker: Optional[BlockerInfo] = None,
+        observed_package: Optional[str] = None,
+    ) -> Tuple[DeviceStateSnapshot, Optional[str], CompletionResult, List[UiNode]]:
+        return (
+            state,
+            expected_pkg,
+            _comp_fail(
+                reason,
+                status=status,
+                elapsed_sec=clock_fn() - start_ts,
+                polls=polls,
+                message=message,
+                blocker=blocker,
+                ui_nodes=cur_nodes,
+                observed_package=observed_package,
+            ),
+            cur_nodes,
+        )
+
     drifted_pkg, next_expected_pkg = _inspect_nodes_package_drift(cur_nodes, expected_pkg)
     has_systemui_body = any(
         n.is_visible and n.package == "com.android.systemui" and n.y2 > 225 for n in cur_nodes
     )
-    needs_state_check = (
-        polls == 1
-        or not cur_nodes
-        or drifted_pkg is not None
-        or has_systemui_body
-    )
-    if needs_state_check:
+    if polls == 1 or not cur_nodes or drifted_pkg is not None or has_systemui_body:
         state = preflight_device_state(adb, wake, sleep_fn)
         screen_err = _screen_error(state)
         if screen_err is not None:
-            return state, expected_pkg, CompletionResult(
-                ok=False,
-                status="needs_agent",
-                reason=screen_err[0],
-                elapsed_sec=clock_fn() - start_ts,
-                polls=polls,
-                message=screen_err[1],
-                ui_digest=build_ui_digest(cur_nodes),
-                last_nodes=tuple(cur_nodes),
-            ), cur_nodes
+            return _poll_err(screen_err[0], screen_err[1])
         poll_fg = state.foreground_package
     else:
         poll_fg = next_expected_pkg or expected_pkg or state.foreground_package
@@ -1311,16 +1045,7 @@ def _validate_poll_screen_and_blockers(
             state = preflight_device_state(adb, wake, sleep_fn)
             screen_err = _screen_error(state)
             if screen_err is not None:
-                return state, expected_pkg, CompletionResult(
-                    ok=False,
-                    status="needs_agent",
-                    reason=screen_err[0],
-                    elapsed_sec=clock_fn() - start_ts,
-                    polls=polls,
-                    message=screen_err[1],
-                    ui_digest=build_ui_digest(cur_nodes),
-                    last_nodes=tuple(cur_nodes),
-                ), cur_nodes
+                return _poll_err(screen_err[0], screen_err[1])
             try:
                 cur_nodes = _dump_nodes(adb)
             except (AdbError, ValueError):
@@ -1334,64 +1059,36 @@ def _validate_poll_screen_and_blockers(
             )
 
     if blocker is not None:
-        return state, expected_pkg, CompletionResult(
-            ok=False,
-            status=blocker.status,
-            reason=blocker.reason,
-            elapsed_sec=clock_fn() - start_ts,
-            polls=polls,
-            message=blocker.message,
-            blocker=blocker,
-            ui_digest=build_ui_digest(cur_nodes),
-            last_nodes=tuple(cur_nodes),
-        ), cur_nodes
+        return _poll_err(blocker.reason, blocker.message, status=blocker.status, blocker=blocker)
 
     if state.notification_shade_open:
-        return state, expected_pkg, CompletionResult(
-            ok=False,
-            status="needs_agent",
-            reason="NOTIFICATION_SHADE_OPEN",
-            elapsed_sec=clock_fn() - start_ts,
-            polls=polls,
-            message="System notification shade / control center opened during completion wait.",
-            ui_digest=build_ui_digest(cur_nodes),
-            last_nodes=tuple(cur_nodes),
-        ), cur_nodes
+        return _poll_err(
+            "NOTIFICATION_SHADE_OPEN",
+            "System notification shade / control center opened during completion wait.",
+        )
 
     if poll_fg in NON_CHAT_SYSTEM_PACKAGES or (
         expected_pkg and poll_fg and poll_fg != expected_pkg
     ):
-        return state, expected_pkg, CompletionResult(
-            ok=False,
-            status="needs_agent",
-            reason="WRONG_FOREGROUND_APP",
-            elapsed_sec=clock_fn() - start_ts,
-            polls=polls,
-            message=(
+        return _poll_err(
+            "WRONG_FOREGROUND_APP",
+            (
                 f"Foreground app drifted from {expected_pkg or profile.display_name!r} "
                 f"to {poll_fg!r} during completion wait."
             ),
-            ui_digest=build_ui_digest(cur_nodes),
-            last_nodes=tuple(cur_nodes),
             observed_package=poll_fg,
-        ), cur_nodes
+        )
 
     expected_pkg = next_expected_pkg
     if drifted_pkg is not None:
-        return state, expected_pkg, CompletionResult(
-            ok=False,
-            status="needs_agent",
-            reason="WRONG_FOREGROUND_APP",
-            elapsed_sec=clock_fn() - start_ts,
-            polls=polls,
-            message=(
+        return _poll_err(
+            "WRONG_FOREGROUND_APP",
+            (
                 f"Visible UI belongs to {drifted_pkg!r} instead of target chat app "
                 f"{expected_pkg or profile.display_name!r} (app may have crashed to launcher, switched, or been covered by a floating window)."
             ),
-            ui_digest=build_ui_digest(cur_nodes),
-            last_nodes=tuple(cur_nodes),
             observed_package=drifted_pkg,
-        ), cur_nodes
+        )
     return state, expected_pkg, None, cur_nodes
 
 
@@ -1497,44 +1194,25 @@ def wait_for_completion(
             break
 
         polls += 1
-        try:
-            if prefetched_nodes is not None:
-                nodes = prefetched_nodes
-                prefetched_nodes = None
-            else:
-                nodes = _dump_nodes(adb)
-            consecutive_dump_errors = 0
-            last_nodes = nodes
-        except (AdbError, ValueError) as exc:
-            consecutive_dump_errors += 1
+        nodes, prefetched_nodes, consecutive_dump_errors, is_idle_busy, state, dump_err = _poll_dump_nodes(
+            adb,
+            prefetched_nodes,
+            state=state,
+            last_nodes=last_nodes,
+            consecutive_dump_errors=consecutive_dump_errors,
+            max_errors=cfg.max_consecutive_dump_errors,
+            wake=wake,
+            sleep_fn=sleep_fn,
+            clock_fn=clock_fn,
+            start_ts=start_ts,
+            polls=polls,
+        )
+        if dump_err is not None:
+            return dump_err
+        if nodes is None:
             stable_intervals = 0
             last_signature = None
-            last_was_busy = isinstance(exc, AdbError) and exc.code == "UI_DUMP_IDLE_BUSY"
-            if not last_was_busy:
-                state = preflight_device_state(adb, wake, sleep_fn)
-                screen_err = _screen_error(state)
-                if screen_err is not None:
-                    return CompletionResult(
-                        ok=False,
-                        status="needs_agent",
-                        reason=screen_err[0],
-                        elapsed_sec=clock_fn() - start_ts,
-                        polls=polls,
-                        message=screen_err[1],
-                        ui_digest=build_ui_digest(last_nodes),
-                        last_nodes=tuple(last_nodes),
-                    )
-            if consecutive_dump_errors >= cfg.max_consecutive_dump_errors:
-                return CompletionResult(
-                    ok=False,
-                    status="needs_agent",
-                    reason="UI_DUMP_UNAVAILABLE",
-                    elapsed_sec=clock_fn() - start_ts,
-                    polls=polls,
-                    message=f"Repeated uiautomator dump failures ({consecutive_dump_errors}x).",
-                    ui_digest=build_ui_digest(last_nodes),
-                    last_nodes=tuple(last_nodes),
-                )
+            last_was_busy = is_idle_busy
             rem = cfg.timeout - (clock_fn() - start_ts)
             if rem <= 0:
                 break
@@ -1542,6 +1220,7 @@ def wait_for_completion(
             active_poll_step += 1
             sleep_fn(min(err_sleep, rem))
             continue
+        last_nodes = nodes
 
         state, expected_pkg, blocker_err, nodes = _validate_poll_screen_and_blockers(
             adb,
@@ -1637,26 +1316,13 @@ def wait_for_completion(
             break
         wait_sec = min(next_sleep, rem)
         if agent is not None:
-            try:
-                if not is_busy and has_reply and not has_done_marker:
-                    # Without an explicit reply action toolbar (done_marker), require the full
-                    # poll_interval dwell so silent thinking/spinner pauses never trigger text_stable early.
-                    sleep_fn(wait_sec)
-                else:
-                    q_ms = 450 if (not is_busy and has_reply and has_done_marker) else 650
-                    min_ms = 350 if wait_sec >= 0.4 else max(50, int(wait_sec * 1000))
-                    t_ms = max(q_ms, int(wait_sec * 1000))
-                    _, q_nodes, _ = agent.wait_quiet(
-                        quiet_ms=q_ms,
-                        timeout_ms=t_ms,
-                        min_wait_ms=min(min_ms, t_ms),
-                        include_tree=True,
-                    )
-                    if q_nodes:
-                        prefetched_nodes = q_nodes
-            except AgentError:
-                agent = None
+            if not is_busy and has_reply and not has_done_marker:
+                # Without an explicit reply action toolbar (done_marker), require the full
+                # poll_interval dwell so silent thinking/spinner pauses never trigger text_stable early.
                 sleep_fn(wait_sec)
+            else:
+                q_ms = 450 if (not is_busy and has_reply and has_done_marker) else 650
+                agent, prefetched_nodes = _sleep_or_wait_quiet(agent, wait_sec, sleep_fn, quiet_ms=q_ms)
         else:
             sleep_fn(wait_sec)
 
@@ -1665,400 +1331,39 @@ def wait_for_completion(
         if last_was_busy
         else ("NO_REPLY_DETECTED" if not saw_any_reply else "TEXT_NOT_STABILIZED")
     )
-    return CompletionResult(
-        ok=False,
+    return _comp_fail(
+        timeout_reason,
         status="timeout",
-        reason=timeout_reason,
         elapsed_sec=clock_fn() - start_ts,
         polls=polls,
         reply_preview=_build_reply_preview(last_novel),
         reply_texts=tuple(last_novel),
-        ui_digest=build_ui_digest(last_nodes),
-        last_nodes=tuple(last_nodes),
+        ui_nodes=last_nodes,
     )
 
 
-def wait_for_media_completion(
-    adb: AdbClient,
-    profile: AppProfile,
-    prompt: Optional[str] = None,
-    baseline_nodes: Sequence[UiNode] = (),
-    baseline_done_count: int = 0,
-    *,
-    timeout: float = 120.0,
-    initial_sleep: float = 4.0,
-    poll_interval: float = 2.5,
-    render_settle_sec: float = 2.5,
-    scroll_probe_on_idle: bool = True,
-    auto_allow_location: bool = True,
-    foreground_pkg: Optional[str] = None,
-    wake: bool = False,
-    sleep_fn: Callable[[float], None] = time.sleep,
-    clock_fn: Callable[[], float] = time.monotonic,
-    initial_state: Optional[DeviceStateSnapshot] = None,
-) -> CompletionResult:
-    """
-    Media/image-generation completion detector eliminating multi-turn & long-prompt false timeouts.
+_MEDIA_REEXPORTS = frozenset({
+    "MEDIA_BUSY_SUBSTRINGS",
+    "MEDIA_FAILURE_SUBSTRINGS",
+    "MEDIA_READY_LABELS",
+    "_collect_media_failure_hits",
+    "_evaluate_media_turn_readiness",
+    "_find_prompt_bubble_bottom",
+    "_is_vertical_shift_of_baseline",
+    "_media_busy_reason",
+    "_media_snapshot",
+    "_probe_media_below_fold",
+    "detect_media_failure",
+    "find_media_image_nodes",
+    "wait_for_media_completion",
+})
 
-    Instead of relying on visible `done_count > baseline_done_count` (which breaks on Turn 2+ once
-    Turn 1's toolbar scrolls off-screen), tracks a three-signal state machine:
-      1. `busy_to_idle+media`: observed busy generation state (`停止`/`正在绘制`/etc.) transition to idle
-         with a visible media container / action chip / new done marker.
-      2. `done_marker+media`: idle with `done_now > baseline_done_count` and visible media or action chip.
-      3. `media_appeared`: idle with a changed media/text snapshot beyond `baseline_nodes` across 2 consecutive
-         idle polls (handles fast generations finishing before the first busy poll).
-    """
-    if initial_sleep < 0 or poll_interval <= 0 or timeout <= 0 or render_settle_sec < 0:
-        raise ValueError("wait_for_media_completion timing parameters must be positive (initial/settle >= 0).")
 
-    start_ts = clock_fn()
-    state_res, expected_pkg, early_err = _preflight_completion_wait(
-        adb, profile, foreground_pkg, wake, sleep_fn, clock_fn, start_ts, initial_state
-    )
-    if early_err is not None:
-        return early_err
-    assert state_res is not None
-    state = state_res
+def __getattr__(name: str) -> Any:
+    if name in _MEDIA_REEXPORTS:
+        from . import media_completion
 
-    baseline_media_nodes = find_media_image_nodes(baseline_nodes, expected_pkg=expected_pkg)
-    baseline_media_sig, _, baseline_tail_texts = _media_snapshot(baseline_nodes, expected_pkg=expected_pkg)
-    baseline_fail_counts = (
-        Counter(_collect_media_failure_hits(baseline_nodes, expected_pkg=expected_pkg, prompt_norm=_norm_text(prompt or "")))
-        if baseline_nodes
-        else Counter()
-    )
-    agent = _get_active_agent(adb) if sleep_fn is time.sleep else None
-    prefetched_nodes: Optional[List[UiNode]] = None
-
-    if initial_sleep > 0:
-        effective_init = min(initial_sleep, timeout)
-        if agent is not None:
-            init_timeout_ms = max(700, int(effective_init * 1000))
-            init_min_ms = min(1500, init_timeout_ms) if effective_init <= 5.0 else init_timeout_ms
-            agent, prefetched_nodes = _sleep_or_wait_quiet(
-                agent, init_timeout_ms / 1000.0, sleep_fn, quiet_ms=700, min_wait_ms=init_min_ms
-            )
-        else:
-            sleep_fn(effective_init)
-
-    polls = 0
-    consecutive_dump_errors = 0
-    saw_busy = False
-    last_was_busy = False
-    idle_confirm_polls = 0
-    appeared_confirm_polls = 0
-    no_media_idle_polls = 0
-    scroll_probes_used = 0
-    last_probe_ts = start_ts - 999.0
-    prev_appeared_sig = None
-    last_nodes: List[UiNode] = []
-
-    while True:
-        elapsed = clock_fn() - start_ts
-        if elapsed > timeout and polls > 0:
-            break
-
-        polls += 1
-        try:
-            if prefetched_nodes is not None:
-                nodes = prefetched_nodes
-                prefetched_nodes = None
-            else:
-                nodes = _dump_nodes(adb)
-            consecutive_dump_errors = 0
-            last_nodes = nodes
-        except (AdbError, ValueError) as exc:
-            consecutive_dump_errors += 1
-            last_was_busy = isinstance(exc, AdbError) and exc.code == "UI_DUMP_IDLE_BUSY"
-            if last_was_busy:
-                saw_busy = True
-            else:
-                state = preflight_device_state(adb, wake, sleep_fn)
-                screen_err = _screen_error(state)
-                if screen_err is not None:
-                    return CompletionResult(
-                        ok=False,
-                        status="needs_agent",
-                        reason=screen_err[0],
-                        elapsed_sec=clock_fn() - start_ts,
-                        polls=polls,
-                        message=screen_err[1],
-                        ui_digest=build_ui_digest(last_nodes),
-                        last_nodes=tuple(last_nodes),
-                    )
-            if consecutive_dump_errors >= 4:
-                return CompletionResult(
-                    ok=False,
-                    status="needs_agent",
-                    reason="UI_DUMP_UNAVAILABLE",
-                    elapsed_sec=clock_fn() - start_ts,
-                    polls=polls,
-                    message=f"Repeated uiautomator dump failures ({consecutive_dump_errors}x).",
-                    ui_digest=build_ui_digest(last_nodes),
-                    last_nodes=tuple(last_nodes),
-                )
-            rem = timeout - (clock_fn() - start_ts)
-            if rem <= 0:
-                break
-            sleep_fn(min(poll_interval, rem))
-            continue
-
-        state, expected_pkg, blocker_err, nodes = _validate_poll_screen_and_blockers(
-            adb,
-            nodes,
-            polls,
-            state,
-            expected_pkg,
-            profile,
-            wake,
-            sleep_fn,
-            clock_fn,
-            start_ts,
-            auto_allow_location=auto_allow_location,
-        )
-        if blocker_err is not None:
-            return blocker_err
-        last_nodes = nodes
-
-        busy_ctrl = has_active_busy_control(nodes, profile, expected_pkg=expected_pkg)
-        cur_media_sig, has_ready_label, cur_tail_texts = _media_snapshot(nodes, expected_pkg=expected_pkg)
-        done_now = count_done_markers(nodes, profile=profile, expected_pkg=expected_pkg)
-        (
-            fresh_media_nodes,
-            has_ready_on_newest,
-            has_done_below_newest,
-            has_done_below_prompt,
-            only_shifted_baseline,
-            prompt_anchor_y,
-        ) = _evaluate_media_turn_readiness(
-            nodes,
-            profile=profile,
-            expected_pkg=expected_pkg,
-            prompt=prompt,
-            baseline_media_nodes=baseline_media_nodes,
-        )
-        newest_media_ready = has_ready_on_newest or has_done_below_newest
-        is_multi_turn_media = bool(baseline_media_sig) or baseline_done_count > 0
-        media_changed = (
-            bool(fresh_media_nodes)
-            and not only_shifted_baseline
-            and (
-                not baseline_media_sig
-                or cur_media_sig != baseline_media_sig
-                or (bool(cur_tail_texts) and cur_tail_texts != baseline_tail_texts)
-            )
-        )
-        already_finished = (
-            bool(fresh_media_nodes)
-            and not only_shifted_baseline
-            and has_ready_on_newest
-            and done_now >= 1
-            and (done_now > baseline_done_count or media_changed)
-        )
-        if busy_ctrl is not None:
-            is_busy = True
-        else:
-            text_busy = _media_busy_reason(nodes, profile, expected_pkg=expected_pkg)
-            is_busy = bool(text_busy) and not already_finished
-        last_was_busy = is_busy
-
-        if is_busy:
-            saw_busy = True
-            idle_confirm_polls = 0
-            appeared_confirm_polls = 0
-            no_media_idle_polls = 0
-            prev_appeared_sig = None
-        else:
-            fail_text = detect_media_failure(
-                nodes,
-                expected_pkg=expected_pkg,
-                prompt=prompt,
-                baseline_failure_counts=baseline_fail_counts,
-            )
-            if fail_text and not (has_ready_on_newest and bool(fresh_media_nodes)):
-                return CompletionResult(
-                    ok=False,
-                    status="failed",
-                    reason="MEDIA_GENERATION_FAILED",
-                    elapsed_sec=clock_fn() - start_ts,
-                    polls=polls,
-                    message=f"Media generation failed in app UI: {fail_text}",
-                    reply_preview=fail_text,
-                    ui_digest=build_ui_digest(nodes),
-                    last_nodes=tuple(nodes),
-                )
-
-            has_media_evidence = bool(fresh_media_nodes) or (
-                has_ready_label and prompt_anchor_y is None and not only_shifted_baseline
-            )
-            signal: Optional[str] = None
-
-            done_increased_for_turn = done_now > baseline_done_count and (
-                prompt_anchor_y is None or has_done_below_prompt or has_ready_on_newest
-            )
-            if done_increased_for_turn and has_media_evidence and (not is_multi_turn_media or newest_media_ready):
-                signal = "done_marker+media"
-            elif saw_busy and (
-                (has_media_evidence and not only_shifted_baseline)
-                or (done_now >= 1 and (prompt_anchor_y is None or has_done_below_prompt))
-            ):
-                idle_confirm_polls += 1
-                if idle_confirm_polls >= 1 or (media_changed and (has_ready_on_newest or done_now >= 1)):
-                    signal = "busy_to_idle+media"
-            elif media_changed and (
-                newest_media_ready if is_multi_turn_media else (has_ready_label or done_now >= 1)
-            ):
-                cur_state_sig = (cur_media_sig, cur_tail_texts, done_now)
-                if prev_appeared_sig == cur_state_sig:
-                    appeared_confirm_polls += 1
-                else:
-                    appeared_confirm_polls = 0
-                    prev_appeared_sig = cur_state_sig
-                if appeared_confirm_polls >= 1:
-                    signal = "media_appeared"
-
-            if signal is None and (
-                (not has_media_evidence and done_now <= baseline_done_count)
-                or only_shifted_baseline
-            ):
-                no_media_idle_polls += 1
-                now_ts = clock_fn()
-                elapsed_now = now_ts - start_ts
-                should_probe = (
-                    scroll_probe_on_idle
-                    and scroll_probes_used < 2
-                    and (
-                        (saw_busy and no_media_idle_polls >= 2)
-                        or (elapsed_now >= min(timeout * 0.45, 55.0) and (now_ts - last_probe_ts) >= 20.0)
-                    )
-                )
-                if should_probe:
-                    scroll_probes_used += 1
-                    last_probe_ts = now_ts
-                    probe_status, probe_detail, scrolled_nodes = _probe_media_below_fold(
-                        adb,
-                        expected_pkg=expected_pkg,
-                        profile=profile,
-                        prompt=prompt,
-                        baseline_nodes=baseline_nodes,
-                        baseline_media_sig=baseline_media_sig,
-                        baseline_tail_texts=baseline_tail_texts,
-                        baseline_done_count=baseline_done_count,
-                        sleep_fn=sleep_fn,
-                    )
-                    if scrolled_nodes:
-                        last_nodes = scrolled_nodes
-                    if probe_status == "failed":
-                        return CompletionResult(
-                            ok=False,
-                            status="failed",
-                            reason="MEDIA_GENERATION_FAILED",
-                            elapsed_sec=clock_fn() - start_ts,
-                            polls=polls,
-                            message=f"Media generation failed in app UI: {probe_detail}",
-                            reply_preview=probe_detail or "",
-                            ui_digest=build_ui_digest(scrolled_nodes),
-                            last_nodes=tuple(scrolled_nodes),
-                        )
-                    if probe_status == "busy":
-                        saw_busy = True
-                        last_was_busy = True
-                        no_media_idle_polls = 0
-                    elif probe_status == "ready":
-                        nodes = scrolled_nodes
-                        _, _, cur_tail_texts = _media_snapshot(scrolled_nodes, expected_pkg=expected_pkg)
-                        signal = probe_detail or "scroll_probe+media"
-            else:
-                no_media_idle_polls = 0
-
-            if signal is not None:
-                final_nodes = list(nodes)
-                if render_settle_sec > 0:
-                    if agent is not None:
-                        settle_ms = max(350, int(render_settle_sec * 1000))
-                        agent, settled_nodes = _sleep_or_wait_quiet(
-                            agent,
-                            settle_ms / 1000.0,
-                            sleep_fn,
-                            quiet_ms=350,
-                            min_wait_ms=min(550, settle_ms),
-                        )
-                        if settled_nodes:
-                            final_nodes = settled_nodes
-                    else:
-                        sleep_fn(render_settle_sec)
-                        try:
-                            refreshed = _dump_nodes(adb)
-                            if refreshed:
-                                final_nodes = refreshed
-                        except (AdbError, ValueError):
-                            pass
-                return CompletionResult(
-                    ok=True,
-                    status="completed",
-                    reason="COMPLETED",
-                    completion_signal=signal,
-                    elapsed_sec=clock_fn() - start_ts,
-                    polls=polls,
-                    reply_preview=_build_reply_preview(cur_tail_texts),
-                    reply_texts=tuple(cur_tail_texts),
-                    last_nodes=tuple(final_nodes),
-                )
-
-        rem = timeout - (clock_fn() - start_ts)
-        if rem <= 0:
-            break
-        wait_sec = min(poll_interval, rem)
-        agent, prefetched_nodes = _sleep_or_wait_quiet(agent, wait_sec, sleep_fn, quiet_ms=650)
-
-    if scroll_probe_on_idle and not last_was_busy:
-        probe_status, probe_detail, scrolled_nodes = _probe_media_below_fold(
-            adb,
-            expected_pkg=expected_pkg,
-            profile=profile,
-            prompt=prompt,
-            baseline_nodes=baseline_nodes,
-            baseline_media_sig=baseline_media_sig,
-            baseline_tail_texts=baseline_tail_texts,
-            baseline_done_count=baseline_done_count,
-            sleep_fn=sleep_fn,
-        )
-        if scrolled_nodes:
-            last_nodes = scrolled_nodes
-        if probe_status == "ready":
-            _, _, cur_tail_texts = _media_snapshot(scrolled_nodes, expected_pkg=expected_pkg)
-            return CompletionResult(
-                ok=True,
-                status="completed",
-                reason="COMPLETED",
-                completion_signal=probe_detail or "scroll_probe+media",
-                elapsed_sec=clock_fn() - start_ts,
-                polls=polls,
-                reply_preview=_build_reply_preview(cur_tail_texts),
-                reply_texts=tuple(cur_tail_texts),
-                last_nodes=tuple(scrolled_nodes),
-            )
-        if probe_status == "failed":
-            return CompletionResult(
-                ok=False,
-                status="failed",
-                reason="MEDIA_GENERATION_FAILED",
-                elapsed_sec=clock_fn() - start_ts,
-                polls=polls,
-                message=f"Media generation failed in app UI: {probe_detail}",
-                reply_preview=probe_detail or "",
-                ui_digest=build_ui_digest(scrolled_nodes),
-                last_nodes=tuple(scrolled_nodes),
-            )
-        if probe_status == "busy":
-            last_was_busy = True
-
-    return CompletionResult(
-        ok=False,
-        status="timeout",
-        reason="STILL_GENERATING" if last_was_busy else "MEDIA_NOT_READY",
-        elapsed_sec=clock_fn() - start_ts,
-        polls=polls,
-        ui_digest=build_ui_digest(last_nodes),
-        last_nodes=tuple(last_nodes),
-    )
+        val = getattr(media_completion, name)
+        globals()[name] = val
+        return val
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
