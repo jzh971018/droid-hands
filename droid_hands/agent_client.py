@@ -178,7 +178,7 @@ class DroidAgentClient:
     def _remove_forward_port(self, port: int) -> None:
         try:
             self._adb("forward", "--remove", f"tcp:{port}", timeout=5.0, check=False)
-        except Exception:
+        except (AgentError, OSError, subprocess.SubprocessError):
             pass
 
     def _try_attach_existing_locked(self, local_sha: str, *, port: Optional[int] = None, keep_forward_on_fail: bool = False) -> bool:
@@ -207,9 +207,9 @@ class DroidAgentClient:
             if ping.get("ok"):
                 try:
                     self._rpc_locked({"cmd": "shutdown"}, timeout=1.5)
-                except Exception:
+                except (AgentError, OSError, ValueError):
                     pass
-        except Exception:
+        except (AgentError, OSError, ValueError):
             pass
         self._close_socket_locked()
         self._connected = False
@@ -357,13 +357,13 @@ class DroidAgentClient:
         if self._reader is not None:
             try:
                 self._reader.close()
-            except Exception:
+            except (OSError, ValueError):
                 pass
             self._reader = None
         if self._sock is not None:
             try:
                 self._sock.close()
-            except Exception:
+            except OSError:
                 pass
             self._sock = None
 
@@ -578,7 +578,7 @@ class DroidAgentClient:
         if send_shutdown and self._sock is not None:
             try:
                 self._rpc_locked({"cmd": "shutdown"}, timeout=3.0)
-            except Exception:
+            except (AgentError, OSError, ValueError):
                 pass
         self._close_socket_locked()
         self._connected = False
@@ -587,21 +587,21 @@ class DroidAgentClient:
             self._forward_port = None
             try:
                 self._adb("forward", "--remove", f"tcp:{port}", timeout=5.0, check=False)
-            except Exception:
+            except (AgentError, OSError, subprocess.SubprocessError):
                 pass
         if self._proc is not None:
             proc = self._proc
             self._proc = None
             try:
                 proc.wait(timeout=2.0)
-            except Exception:
+            except (subprocess.SubprocessError, OSError):
                 try:
                     proc.terminate()
                     proc.wait(timeout=1.5)
-                except Exception:
+                except (subprocess.SubprocessError, OSError):
                     try:
                         proc.kill()
-                    except Exception:
+                    except OSError:
                         pass
 
     def close(self, *, shutdown_agent: Optional[bool] = None) -> None:

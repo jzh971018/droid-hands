@@ -248,7 +248,7 @@ def _run_dnssd_capture(
             rem_out, _ = proc.communicate(timeout=0.3)
             if rem_out:
                 chunks.append(rem_out)
-        except Exception:
+        except (subprocess.SubprocessError, OSError, ValueError):
             pass
     return b"".join(chunks).decode("utf-8", errors="replace")
 

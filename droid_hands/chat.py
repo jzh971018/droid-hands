@@ -359,12 +359,12 @@ def perform_agent_action(
         raise ValueError("Tap coordinates must be within 0..1080 by 0..2340.")
     if settle_sec < 0 or launch_wait_sec < 0:
         raise ValueError("Action delays must be non-negative.")
-    target_pkg = None
+    target_pkg: Optional[str] = None
     if launch is not None:
         if launch.lower() in ("auto", "generic"):
             raise ValueError("Choose a specific app profile or Android package to launch.")
         profile = PROFILES_BY_NAME.get(launch.lower())
-        target_pkg = profile.package if profile else launch
+        target_pkg = (profile.package if (profile and profile.package) else launch)
         validate_package_name(target_pkg)
 
     state = preflight_device_state(adb, wake, sleep_fn)
@@ -1087,7 +1087,8 @@ def _try_diagnostic_capture(
             sleep_fn=sleep_fn,
         )
         return shots[0].path if shots else None
-    except Exception:
+    except (AdbError, AgentError, PrivacyBlockedError, OSError, ValueError):
+        logging.debug("Diagnostic screenshot capture skipped after failure", exc_info=True)
         return None
 
 

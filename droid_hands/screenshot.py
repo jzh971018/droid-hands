@@ -223,7 +223,7 @@ def load_png_bytes(data: bytes) -> Image.Image:
         im = Image.open(io.BytesIO(data))
         im.load()
         return im
-    except Exception as exc:
+    except (OSError, ValueError, SyntaxError, EOFError) as exc:
         raise AdbError("SCREENCAP_INVALID", f"Failed to decode PNG screenshot: {exc}") from exc
 
 

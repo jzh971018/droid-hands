@@ -1,6 +1,7 @@
 """Media attachment (MediaStore ACTION_SEND) and generated-image lightbox/original capture primitives."""
 from __future__ import annotations
 
+import logging
 import os
 import re
 import shlex
@@ -170,12 +171,12 @@ def attach_image_session(
                 adb.shell(f"content delete --uri {uri}", check=False)
             elif inserted:
                 adb.shell(f"content delete --uri {media} --where {where}", check=False)
-        except Exception:
-            pass
+        except (AdbError, OSError):
+            logging.debug("Failed to delete temporary MediaStore row during cleanup", exc_info=True)
         try:
             adb.shell(f"rm -f {staged}", check=False)
-        except Exception:
-            pass
+        except (AdbError, OSError):
+            logging.debug("Failed to remove temporary staged file during cleanup", exc_info=True)
 
 
 def is_image_lightbox_open(
@@ -475,7 +476,7 @@ def capture_image_result(
                 back_nodes = _wait_and_dump(0.8, quiet_ms=220, min_ms=180)
                 if not is_image_lightbox_open(back_nodes, profile=profile):
                     break
-            except Exception:
+            except (AdbError, AgentError, OSError, ValueError):
                 break
 
     return MediaCaptureResult(

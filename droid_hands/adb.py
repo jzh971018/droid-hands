@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import logging
 import os
 import re
 import signal
@@ -10,30 +11,29 @@ import threading
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 from .adb_discovery import (
-    DEFAULT_ADB_CANDIDATES,
+    DEFAULT_ADB_CANDIDATES as DEFAULT_ADB_CANDIDATES,
     AdbError,
-    DeviceTransport,
+    DeviceTransport as DeviceTransport,
     RunnerFn,
-    _extract_mdns_hw_hint,
-    _probe_hw_serial,
-    _reconnect_mdns,
-    _run_dnssd_capture,
-    discover_dnssd_services,
+    _extract_mdns_hw_hint as _extract_mdns_hw_hint,
+    _probe_hw_serial as _probe_hw_serial,
+    _reconnect_mdns as _reconnect_mdns,
+    _run_dnssd_capture as _run_dnssd_capture,
+    discover_dnssd_services as discover_dnssd_services,
     find_adb_binary,
-    parse_adb_devices,
-    parse_dnssd_addresses,
-    parse_dnssd_browse,
-    parse_dnssd_lookup,
-    parse_mdns_services,
+    parse_adb_devices as parse_adb_devices,
+    parse_dnssd_addresses as parse_dnssd_addresses,
+    parse_dnssd_browse as parse_dnssd_browse,
+    parse_dnssd_lookup as parse_dnssd_lookup,
+    parse_mdns_services as parse_mdns_services,
     resolve_serial,
 )
 from .adb_transport import (
-    DEFAULT_ADB_HOST,
-    DEFAULT_ADB_PORT,
+    DEFAULT_ADB_HOST as DEFAULT_ADB_HOST,
+    DEFAULT_ADB_PORT as DEFAULT_ADB_PORT,
     _AdbServiceRejected,
     _AdbSocketTransport,
     _AdbSocketUnavailable,
@@ -356,11 +356,12 @@ class AdbClient:
         try:
             self.agent.start()
             return self.agent
-        except Exception:
+        except (AgentError, AdbError, OSError, subprocess.SubprocessError, ValueError):
+            logging.debug("On-device agent startup failed; falling back to ADB", exc_info=True)
             self._agent_failed = True
             try:
                 self.agent.close()
-            except Exception:
+            except (AgentError, AdbError, OSError, subprocess.SubprocessError):
                 pass
             if self._owns_agent:
                 self.agent = None
@@ -372,7 +373,7 @@ class AdbClient:
             self.agent = None
             try:
                 agent.close()
-            except Exception:
+            except (AgentError, AdbError, OSError, subprocess.SubprocessError):
                 pass
         transport = getattr(self, "_socket_transport", None)
         if transport is not None:
@@ -381,7 +382,7 @@ class AdbClient:
     def __del__(self) -> None:
         try:
             self.close()
-        except Exception:
+        except (AgentError, AdbError, OSError, subprocess.SubprocessError, RuntimeError):
             pass
 
     @property
@@ -457,7 +458,8 @@ class AdbClient:
         try:
             proc = self._run_via_socket(cmd, args, timeout=timeout, binary=binary)
             if proc is None:
-                proc = self.runner(
+                run_fn = self.runner or subprocess.run
+                proc = run_fn(
                     cmd,
                     capture_output=True,
                     text=not binary,
@@ -947,7 +949,7 @@ class AdbClient:
     def screencap_png(self, timeout: float = 20.0) -> bytes:
         """Capture lossless PNG screenshot directly into host memory and validate PNG integrity."""
         proc = self.run("exec-out", "screencap", "-p", timeout=timeout, check=True, binary=True)
-        data: bytes = proc.stdout if isinstance(proc.stdout, (bytes, bytearray)) else b""
+        data: bytes = bytes(proc.stdout) if isinstance(proc.stdout, (bytes, bytearray)) else b""
         if len(data) < 64 or not data.startswith(PNG_SIGNATURE):
             raise AdbError(
                 "SCREENCAP_INVALID",

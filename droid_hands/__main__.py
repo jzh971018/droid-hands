@@ -309,7 +309,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
             if args.command == "send":
                 assert prevalidated_prompt is not None
-                res = send_prompt(
+                send_res = send_prompt(
                     adb=adb,
                     prompt=prevalidated_prompt,
                     app=args.app,
@@ -317,7 +317,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     click_send=not args.no_click_send,
                     wake=args.wake,
                 )
-                return _emit_json(res.to_dict(), exit_code=_exit_code_for_status(res.ok, res.status))
+                return _emit_json(send_res.to_dict(), exit_code=_exit_code_for_status(send_res.ok, send_res.status))
 
             if args.command == "wait":
                 if args.initial_sleep is not None and args.initial_sleep < 0:
@@ -331,7 +331,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 fg_pkg = state.foreground_package
                 profile = resolve_profile(args.app, foreground_package=fg_pkg)
                 if args.media:
-                    res = wait_for_media_completion(
+                    wait_res = wait_for_media_completion(
                         adb=adb,
                         profile=profile,
                         prompt=args.prompt,
@@ -349,7 +349,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                         poll_interval=args.poll_interval,
                         timeout=args.timeout,
                     )
-                    res = wait_for_completion(
+                    wait_res = wait_for_completion(
                         adb=adb,
                         profile=profile,
                         prompt=args.prompt,
@@ -358,26 +358,26 @@ def main(argv: Optional[List[str]] = None) -> int:
                         wake=args.wake,
                         initial_state=state,
                     )
-                final_fg = res.observed_package or fg_pkg
+                final_fg = wait_res.observed_package or fg_pkg
                 result_app = profile.name
-                if res.polls == 0:
-                    if res.reason in ("SCREEN_ASLEEP", "DEVICE_LOCKED"):
+                if wait_res.polls == 0:
+                    if wait_res.reason in ("SCREEN_ASLEEP", "DEVICE_LOCKED"):
                         final_fg = None
-                    elif res.reason == "NOTIFICATION_SHADE_OPEN":
+                    elif wait_res.reason == "NOTIFICATION_SHADE_OPEN":
                         final_fg = "com.android.systemui"
-                    if res.reason in ("SCREEN_ASLEEP", "DEVICE_LOCKED", "NOTIFICATION_SHADE_OPEN"):
+                    if wait_res.reason in ("SCREEN_ASLEEP", "DEVICE_LOCKED", "NOTIFICATION_SHADE_OPEN"):
                         result_app = args.app
                 payload = {
                     "serial": adb.serial,
                     "app": result_app,
                     "package": final_fg,
-                    **res.to_dict(),
+                    **wait_res.to_dict(),
                 }
-                return _emit_json(payload, exit_code=_exit_code_for_status(res.ok, res.status))
+                return _emit_json(payload, exit_code=_exit_code_for_status(wait_res.ok, wait_res.status))
 
             if args.command == "chat":
                 assert prevalidated_prompt is not None
-                res = auto_chat(
+                chat_res = auto_chat(
                     adb=adb,
                     prompt=prevalidated_prompt,
                     out_path=Path(args.out),
@@ -402,7 +402,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     scrcpy_bin=args.scrcpy_bin,
                     verify_video=not args.no_verify_video,
                 )
-                return _emit_json(res.to_dict(), exit_code=_exit_code_for_status(res.ok, res.status))
+                return _emit_json(chat_res.to_dict(), exit_code=_exit_code_for_status(chat_res.ok, chat_res.status))
 
             if args.command == "record":
                 payload = record_screen(
@@ -429,7 +429,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 if state.locked:
                     raise AdbError("DEVICE_LOCKED", "Device lockscreen is active; unlock before capturing.")
                 profile = resolve_profile(args.app, foreground_package=state.foreground_package)
-                res = capture_image_result(
+                media_res = capture_image_result(
                     adb=adb,
                     out_preview=Path(args.preview_out) if args.preview_out else None,
                     out_original=Path(args.original_out) if args.original_out else None,
@@ -438,7 +438,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     remove_remote_saved=not args.keep_remote,
                     enable_watermark_removal=not args.keep_watermark,
                 )
-                return _emit_json({"serial": adb.serial, "app": profile.name, **res.to_dict()}, exit_code=0)
+                return _emit_json({"serial": adb.serial, "app": profile.name, **media_res.to_dict()}, exit_code=0)
 
             return _emit_json({"ok": False, "status": "error", "reason": "UNKNOWN_COMMAND"}, exit_code=1)
         finally:

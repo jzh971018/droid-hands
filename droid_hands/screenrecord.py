@@ -162,7 +162,7 @@ def _dump_nodes_safe(adb: Any, parse_nodes_fn: Optional[Callable[[str], Sequence
             res = dump_nodes_fn()
             if isinstance(res, (list, tuple)):
                 return list(res)
-        except Exception:
+        except (AdbError, OSError, ValueError, RuntimeError):
             pass
     xml_fn = getattr(adb, "dump_ui_xml", None)
     if callable(xml_fn) and callable(parse_nodes_fn):
@@ -170,7 +170,7 @@ def _dump_nodes_safe(adb: Any, parse_nodes_fn: Optional[Callable[[str], Sequence
             xml = xml_fn()
             if isinstance(xml, str) and "<hierarchy" in xml:
                 return list(parse_nodes_fn(xml))
-        except Exception:
+        except (AdbError, OSError, ValueError, RuntimeError):
             pass
     return []
 
@@ -227,10 +227,11 @@ def scroll_recording_to_bottom(
     for _ in range(max_pages):
         if clock_fn() >= deadline:
             break
-        if use_agent_drag:
+        if use_agent_drag and agent is not None:
             try:
                 agent.drag(*RECORD_SHOWCASE_SWIPE, move_ms=move_ms, hold_ms=hold_ms, steps=steps)
-            except Exception:
+            except (AdbError, OSError, RuntimeError, ValueError):
+                logging.debug("Agent drag failed during recording scroll; falling back to adb.swipe", exc_info=True)
                 use_agent_drag = False
                 adb.swipe(*RECORD_SHOWCASE_SWIPE, duration_ms=move_ms)
         else:
@@ -413,7 +414,7 @@ class ScrcpyRecorder:
             try:
                 self._proc.terminate()
                 self._proc.wait(timeout=3.0)
-            except Exception:
+            except (subprocess.SubprocessError, OSError):
                 self._proc.kill()
             self.stopped = True
             raise _record_error("scrcpy recording did not finalize cleanly", self.error_cls)
@@ -449,11 +450,11 @@ class ScrcpyRecorder:
                     try:
                         self._proc.send_signal(signal.SIGINT)
                         self._proc.wait(timeout=4.0)
-                    except Exception:
+                    except (subprocess.SubprocessError, OSError):
                         try:
                             self._proc.kill()
                             self._proc.wait(timeout=2.0)
-                        except Exception:
+                        except (subprocess.SubprocessError, OSError):
                             pass
                 self.stopped = True
         except Exception:
@@ -629,7 +630,7 @@ class AutoRecorder:
         if self._delegate is not None:
             return
         if self._can_try_scrcpy():
-            rec = self.scrcpy_cls(
+            scrcpy_rec = self.scrcpy_cls(
                 self.adb,
                 self.output,
                 seconds=self.seconds,
@@ -639,15 +640,15 @@ class AutoRecorder:
                 scrcpy_bin=self.scrcpy_bin,
             )
             try:
-                rec.start()
-                self._delegate = rec
+                scrcpy_rec.start()
+                self._delegate = scrcpy_rec
                 self.backend_used = "scrcpy"
                 return
             except (self.error_cls, ScreenRecordError):
                 if self.backend == "scrcpy":
                     raise
                 logging.warning("scrcpy recorder failed to start; falling back to on-device screenrecord", exc_info=True)
-        rec = self.screenrecord_cls(
+        fb_rec = self.screenrecord_cls(
             self.adb,
             self.output,
             seconds=self.seconds,
@@ -655,8 +656,8 @@ class AutoRecorder:
             probe=self.probe,
             sleep=self.sleep,
         )
-        rec.start()
-        self._delegate = rec
+        fb_rec.start()
+        self._delegate = fb_rec
         self.backend_used = "screenrecord"
 
     def stop(self, *, verify_running: bool = True) -> None:
