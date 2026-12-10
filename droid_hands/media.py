@@ -357,7 +357,7 @@ def capture_image_result(
         if agent is not None:
             try:
                 t_ms = max(quiet_ms, int(wait_sec * 1000))
-                _, tree = agent.wait_quiet(
+                _, tree, _ = agent.wait_quiet(
                     quiet_ms=quiet_ms,
                     timeout_ms=t_ms,
                     min_wait_ms=min(min_ms, t_ms),

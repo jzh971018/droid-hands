@@ -507,7 +507,7 @@ def perform_agent_action(
             try:
                 t_ms = max(220, int(settle_sec * 1000))
                 min_ms = min(150, t_ms)
-                _, tree = agent_settle.wait_quiet(
+                _, tree, _ = agent_settle.wait_quiet(
                     quiet_ms=220,
                     timeout_ms=t_ms,
                     min_wait_ms=min_ms,

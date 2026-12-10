@@ -89,6 +89,11 @@ class FakeAgent:
     def tap(self, x, y):
         self.calls.append(("tap", x, y))
 
+    def wait_quiet(self, **kw):
+        self.calls.append(("wait_quiet", kw))
+        nodes = self.nodes_seq.pop(0) if self.nodes_seq else _make_blank_qwen_nodes()
+        return True, nodes, {"ok": True, "quiet": True}
+
     def drag(self, x1, y1, x2, y2, **kw):
         self.calls.append(("drag", x1, y1, x2, y2, kw))
         return {"ok": True}
@@ -414,6 +419,30 @@ class AgentPhase1Tests(unittest.TestCase):
             finally:
                 srv1.close()
                 srv2.close()
+
+    def test_perform_agent_action_unpacks_three_tuple_wait_quiet(self):
+        import time as _time
+        from droid_hands.chat import perform_agent_action
+
+        post_nodes = _make_blank_qwen_nodes()
+        agent = FakeAgent()
+        agent.nodes_seq = [post_nodes, post_nodes]
+        adb = AdbClient(
+            serial="dev-1",
+            adb_bin="adb",
+            runner=lambda cmd, **kw: SimpleNamespace(returncode=0, stdout="", stderr=""),
+            use_agent=False,
+            agent=agent,
+        )
+        res = perform_agent_action(
+            adb,
+            tap_xy=(500, 500),
+            settle_sec=0.3,
+            inspect_after=True,
+            sleep_fn=_time.sleep,
+        )
+        self.assertTrue(res.ok)
+        self.assertTrue(any(c[0] == "wait_quiet" for c in agent.calls))
 
 
 if __name__ == "__main__":
